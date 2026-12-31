@@ -1,5 +1,9 @@
 # `dash_mpd` (`Blood-Libs/dash-mpd`)
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/dash-mpd@v0.1.0 --name dash_mpd` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) ISO/IEC 23009-1 MPEG-DASH (`.mpd`) Adaptive Video Streaming Manifest codec
 over raw UTF-8 `[u8]` byte slices — **zero capabilities (`caps: []`), `0 unsafe`, `0 extern service`,
 zero external dependencies**, compatible with **Native LLVM**, **BIR VM**, and freestanding
@@ -89,6 +93,27 @@ parser crate `emarsden/dash-mpd-core` (`dash-mpd-core 0.1.1`, MIT, split out fro
 `dash-mpd-core 0.1.1` (which pulls `chrono` with default features including `wasmbind` on
 `wasm32-unknown-unknown`), Blood `dash_mpd` has **zero external dependencies** and compiles
 directly to freestanding `wasm32-unknown-unknown` with **0 host imports**.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `dash-mpd-core` 0.1.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`4860452758717666227`), ABBA interleaving, and `5×` liveness gates. Full harness and all 189 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 183-dash-mpd Benchmark Workload (ISO/IEC 23009-1 MPEG-DASH `.mpd` Manifest Codec)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.349 ms/call | 2.699 ms/call | **Blood 7.74× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2200 KiB | 4264 KiB | -48% |
+| **Native ELF binary** (stripped release) | 329.3 KiB | 1935.2 KiB | -83% |
+| **Release build time** (cold) | 2.9s | 33.4s | 11.5× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.450 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 226.6 KiB / **76.9 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 120.8 KiB / **54.4 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=14 executed=14 passed=14 failed=0 skipped=0 refused=0` (0.94s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 7.74× faster natively** (`0.349 ms` vs `2.699 ms`) and Blood runs **100% freestanding in WASM32** (`0.450 ms`, `54.4 KiB` `Oz` gz, `0` host imports), whereas `dash-mpd-core` 0.1.1 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -83% native ELF, and -48% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
