@@ -1,0 +1,200 @@
+/// Zero-allocation error taxonomy (`DashMpdError`), half-open `ByteSpan`, and
+/// checked arithmetic & slice utilities for ISO/IEC 23009-1 MPEG-DASH `.mpd` manifests.
+///
+/// Every error variant and span type is `@derive(Copy, Eq, Show)` so zero-allocation
+/// streaming APIs (`parse_iso8601_duration`, `parse_iso8601_datetime`,
+/// `expand_segment_template_into`, `scan_mpd_summary`) remain completely heap-free
+/// on both success and failure paths.
+namespace dash_mpd
+
+/// Maximum XML element nesting depth permitted by the streaming scanner & parser.
+pub const MAX_XML_DEPTH: u64 = 64u64
+
+/// Canonical MPEG-DASH 2011 XML namespace URI.
+pub const MPD_XMLNS: str = "urn:mpeg:dash:schema:mpd:2011"
+
+/// Canonical Common Encryption (`cenc`) XML namespace URI.
+pub const CENC_XMLNS: str = "urn:mpeg:cenc:2013"
+
+/// Canonical Microsoft PlayReady (`mspr`) XML namespace URI.
+pub const MSPR_XMLNS: str = "urn:microsoft:playready"
+
+/// Canonical DASH-IF ClearKey (`dashif`) XML namespace URI.
+pub const DASHIF_XMLNS: str = "https://dashif.org/guidelines/clearKey"
+
+/// Canonical XLink (`xlink`) XML namespace URI.
+pub const XLINK_XMLNS: str = "http://www.w3.org/1999/xlink"
+
+/// All recoverable parsing, validation, template expansion, and serialization errors
+/// for ISO/IEC 23009-1 MPEG-DASH `.mpd` manifests.
+@derive(Copy, Eq, Show)
+pub enum DashMpdError {
+    /// Input buffer was empty or contained no XML document.
+    EmptyInput
+    /// Input contained an invalid UTF-8 byte sequence at `at`.
+    InvalidUtf8 { pub at: u64 }
+    /// XML syntax was malformed (invalid tag/attribute/punctuation) at byte offset `at`.
+    MalformedXml { pub at: u64 }
+    /// XML input ended unexpectedly before a tag, comment, CDATA, or element closed.
+    UnexpectedEof { pub at: u64 }
+    /// Closing tag name did not match the currently open element at byte offset `at`.
+    MismatchedClosingTag { pub at: u64 }
+    /// Document root element was not `<MPD>`.
+    UnexpectedRootElement { pub at: u64 }
+    /// Element nesting exceeded `MAX_XML_DEPTH` (`64`).
+    NestingLimitExceeded { pub at: u64 }
+    /// Character or named XML entity reference (`&...;`) was invalid at byte offset `at`.
+    InvalidEntity { pub at: u64 }
+    /// ISO-8601 `xs:duration` string was malformed, empty, or negative.
+    InvalidDuration { pub at: u64 }
+    /// ISO-8601 `xs:dateTime` string was malformed or had an out-of-range calendar field.
+    InvalidDateTime { pub at: u64 }
+    /// Numeric attribute (`u64`, `i64`, `u8`, `f64`) was invalid or out of range.
+    InvalidNumber { pub at: u64 }
+    /// XML boolean attribute was not `true`, `false`, `1`, or `0`.
+    InvalidBool { pub at: u64 }
+    /// Checked integer arithmetic overflowed `u64` / `i64` bounds.
+    IntegerOverflow
+    /// Segment URL template (`$RepresentationID$`, `$Number%0Nd$`, `$Time$`, `$Bandwidth$`) was malformed.
+    InvalidTemplate { pub at: u64 }
+    /// Caller-supplied output buffer for zero-alloc template expansion was too small.
+    OutputBufferTooSmall { pub needed: u64, pub available: u64 }
+    /// `SegmentTimeline` contained invalid timing/repeat invariants (e.g. zero duration or unbounded `-1`).
+    InvalidSegmentTimeline { pub at: u64 }
+    /// Writer received invalid input (e.g. non-finite float or missing required attribute).
+    InvalidWriterInput
+}
+
+/// Zero-copy half-open byte span `[start, end)` referencing a source buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    /// Inclusive starting byte offset.
+    pub start: u64
+    /// Exclusive ending byte offset.
+    pub end: u64
+}
+
+/// Construct an empty `ByteSpan` at offset `0`.
+@inline(always)
+pub fn ByteSpan.empty() -> ByteSpan {
+    ByteSpan { start: 0u64, end: 0u64 }
+}
+
+/// Construct a `ByteSpan` covering `[start, end)`.
+@inline(always)
+pub fn ByteSpan.new(start: u64, end: u64) -> ByteSpan {
+    ByteSpan { start, end }
+}
+
+/// Byte length covered by `sp`.
+@inline(always)
+pub fn ByteSpan.len(sp: ByteSpan) -> u64 {
+    if sp.end > sp.start { sp.end - sp.start } else { 0u64 }
+}
+
+/// True if `sp` covers zero bytes.
+@inline(always)
+pub fn ByteSpan.is_empty(sp: ByteSpan) -> bool {
+    sp.end <= sp.start
+}
+
+/// Borrow the byte slice covered by `sp` inside `src`.
+@inline(always)
+pub fn ByteSpan.slice(sp: ByteSpan, src: [u8]) -> [u8] from { src } {
+    let n: u64 = src.len()
+    let s: u64 = if sp.start > n { n } else { sp.start }
+    let e: u64 = if sp.end > n { n } else if sp.end < s { s } else { sp.end }
+    src[s..e]
+}
+
+/// Zero-allocation exact byte equality between `sp` in `src` and string literal `lit`.
+@inline(always)
+pub fn ByteSpan.eq_str(sp: ByteSpan, src: [u8], lit: str) -> bool {
+    let lb: [u8] = lit
+    let n: u64 = sp.len()
+    if n != lb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if src[sp.start + i] != lb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Overflow-checked `u64` addition.
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { DashMpdError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+/// Overflow-checked `u64` multiplication.
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { DashMpdError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Zero-allocation exact byte-slice equality.
+@inline(always)
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive byte-slice equality.
+@inline(always)
+pub fn bytes_eq_ignore_ascii_case(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u8 = if a[i] >= 65u8 && a[i] <= 90u8 { a[i] + 32u8 } else { a[i] }
+        let cb: u8 = if b[i] >= 65u8 && b[i] <= 90u8 { b[i] + 32u8 } else { b[i] }
+        if ca != cb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation prefix check on byte slices.
+@inline(always)
+pub fn bytes_starts_with(s: [u8], prefix: [u8]) -> bool {
+    let pn: u64 = prefix.len()
+    if s.len() < pn {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pn {
+        if s[i] != prefix[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}

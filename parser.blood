@@ -1,0 +1,1116 @@
+/// ISO/IEC 23009-1 MPEG-DASH `.mpd` recursive-descent XML parser (`parse_mpd`)
+/// and zero-allocation single-pass streaming summary scanner (`scan_mpd_summary`).
+namespace dash_mpd
+
+// ---------------------------------------------------------------------------
+// Shared Element Parsers (Owned Model)
+// ---------------------------------------------------------------------------
+
+priv fn parse_descriptor_attrs(src: [u8], tok: TagToken) -> Descriptor fails { DashMpdError } {
+    let id: Option<str> = .None
+    let scheme_id_uri: str = ""
+    let value: Option<str> = .None
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "schemeIdUri") {
+            scheme_id_uri = decode_xml_span_to_str(src, a.value)?
+        } else if span_eq(src, a.local_name, "value") {
+            value = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "id") {
+            id = .Some(decode_xml_span_to_str(src, a.value)?)
+        }
+    }
+    Descriptor { id, scheme_id_uri, value }
+}
+
+priv fn parse_descriptor_elem(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> Descriptor fails { DashMpdError } {
+    let d: Descriptor = parse_descriptor_attrs(src, tok)?
+    if !tok.self_closing {
+        skip_element_subtree(src, mut cur, tok, depth)?
+    }
+    d
+}
+
+priv fn parse_base_url(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> BaseUrl fails { DashMpdError } {
+    let bu: BaseUrl = BaseUrl.new("")
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "serviceLocation") {
+            bu.service_location = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "byteRange") {
+            bu.byte_range = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "availabilityTimeOffset") {
+            bu.availability_time_offset = .Some(parse_f64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "availabilityTimeComplete") {
+            bu.availability_time_complete = .Some(parse_bool_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "timeShiftBufferDepth") {
+            bu.time_shift_buffer_depth = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "priority") {
+            bu.priority = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "weight") {
+            bu.weight = .Some(parse_i64_span(src, a.value)?)
+        }
+    }
+    bu.url = read_leaf_str(src, mut cur, tok, depth)?
+    bu
+}
+
+priv fn parse_program_info(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> ProgramInformation fails { DashMpdError } {
+    if depth >= MAX_XML_DEPTH {
+        fail .NestingLimitExceeded { at: tok.tag_at }
+    }
+    let pi: ProgramInformation = ProgramInformation.new()
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "lang") {
+            pi.lang = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "moreInformationURL") {
+            pi.more_information_url = .Some(decode_xml_span_to_str(src, a.value)?)
+        }
+    }
+    if tok.self_closing {
+        return pi
+    }
+    loop {
+        let child: TagToken = next_tag(src, mut cur, true)?
+        match child.kind {
+            .Start => {
+                if span_eq(src, child.local_name, "Title") {
+                    validate_tag_attrs(src, child)?
+                    pi.title = .Some(read_leaf_str(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "Source") {
+                    validate_tag_attrs(src, child)?
+                    pi.source = .Some(read_leaf_str(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "Copyright") {
+                    validate_tag_attrs(src, child)?
+                    pi.copyright = .Some(read_leaf_str(src, mut cur, child, depth + 1u64)?)
+                } else {
+                    validate_tag_attrs(src, child)?
+                    skip_element_subtree(src, mut cur, child, depth + 1u64)?
+                }
+            }
+            .End => {
+                if !spans_eq(src, child.full_name, tok.full_name) {
+                    fail .MismatchedClosingTag { at: child.tag_at }
+                }
+                return pi
+            }
+            .Eof => fail .UnexpectedEof { at: tok.tag_at },
+        }
+    }
+}
+
+priv fn parse_content_protection(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> ContentProtection fails { DashMpdError } {
+    if depth >= MAX_XML_DEPTH {
+        fail .NestingLimitExceeded { at: tok.tag_at }
+    }
+    let cp: ContentProtection = ContentProtection.new("", .None)
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "schemeIdUri") {
+            cp.scheme_id_uri = decode_xml_span_to_str(src, a.value)?
+        } else if span_eq(src, a.local_name, "value") {
+            cp.value = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "id") {
+            cp.id = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "robustness") {
+            cp.robustness = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "refId") {
+            cp.ref_id = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "ref") {
+            cp.ref_attr = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "default_KID") {
+            cp.default_kid = .Some(decode_xml_span_to_str(src, a.value)?)
+        }
+    }
+    if tok.self_closing {
+        return cp
+    }
+    loop {
+        let child: TagToken = next_tag(src, mut cur, true)?
+        match child.kind {
+            .Start => {
+                if span_eq(src, child.local_name, "pssh") {
+                    validate_tag_attrs(src, child)?
+                    let txt: str = read_leaf_str(src, mut cur, child, depth + 1u64)?
+                    cp.pssh.push(txt)
+                } else if span_eq(src, child.local_name, "pro") {
+                    validate_tag_attrs(src, child)?
+                    cp.mspr_pro = .Some(read_leaf_str(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "laurl") {
+                    validate_tag_attrs(src, child)?
+                    cp.laurl = .Some(read_leaf_str(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "Laurl") {
+                    validate_tag_attrs(src, child)?
+                    cp.clearkey_laurl = .Some(read_leaf_str(src, mut cur, child, depth + 1u64)?)
+                } else {
+                    validate_tag_attrs(src, child)?
+                    skip_element_subtree(src, mut cur, child, depth + 1u64)?
+                }
+            }
+            .End => {
+                if !spans_eq(src, child.full_name, tok.full_name) {
+                    fail .MismatchedClosingTag { at: child.tag_at }
+                }
+                return cp
+            }
+            .Eof => fail .UnexpectedEof { at: tok.tag_at },
+        }
+    }
+}
+
+priv fn parse_initialization(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> Initialization fails { DashMpdError } {
+    let init: Initialization = Initialization { source_url: .None, range: .None }
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "sourceURL") {
+            init.source_url = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "range") {
+            init.range = .Some(decode_xml_span_to_str(src, a.value)?)
+        }
+    }
+    if !tok.self_closing {
+        skip_element_subtree(src, mut cur, tok, depth)?
+    }
+    init
+}
+
+priv fn parse_rep_index(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> RepresentationIndex fails { DashMpdError } {
+    let ri: RepresentationIndex = RepresentationIndex { source_url: .None, range: .None }
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "sourceURL") {
+            ri.source_url = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "range") {
+            ri.range = .Some(decode_xml_span_to_str(src, a.value)?)
+        }
+    }
+    if !tok.self_closing {
+        skip_element_subtree(src, mut cur, tok, depth)?
+    }
+    ri
+}
+
+priv fn parse_timeline_s(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> TimelineEntry fails { DashMpdError } {
+    let entry: TimelineEntry = TimelineEntry { t: .None, d: 0u64, r: .None, n: .None, k: .None }
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        let alen: u64 = a.local_name.len()
+        if alen == 1u64 {
+            let b0: u8 = src[a.local_name.start]
+            if b0 == 100u8 {
+                // 'd'
+                entry.d = parse_u64_span(src, a.value)?
+            } else if b0 == 116u8 {
+                // 't'
+                entry.t = .Some(parse_u64_span(src, a.value)?)
+            } else if b0 == 114u8 {
+                // 'r'
+                entry.r = .Some(parse_i64_span(src, a.value)?)
+            } else if b0 == 110u8 {
+                // 'n'
+                entry.n = .Some(parse_u64_span(src, a.value)?)
+            } else if b0 == 107u8 {
+                // 'k'
+                entry.k = .Some(parse_u64_span(src, a.value)?)
+            }
+        }
+    }
+    if !tok.self_closing {
+        skip_element_subtree(src, mut cur, tok, depth)?
+    }
+    entry
+}
+
+priv fn parse_segment_timeline(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> SegmentTimeline fails { DashMpdError } {
+    if depth >= MAX_XML_DEPTH {
+        fail .NestingLimitExceeded { at: tok.tag_at }
+    }
+    validate_tag_attrs(src, tok)?
+    let tl: SegmentTimeline = SegmentTimeline { entries: Vec.with_capacity<TimelineEntry>(16u64) }
+    if tok.self_closing {
+        return tl
+    }
+    loop {
+        let child: TagToken = next_tag(src, mut cur, false)?
+        match child.kind {
+            .Start => {
+                if child.local_name.len() == 1u64 && src[child.local_name.start] == 83u8 {
+                    // `<S .../>`
+                    let s: TimelineEntry = parse_timeline_s(src, mut cur, child, depth + 1u64)?
+                    tl.entries.push(s)
+                } else {
+                    validate_tag_attrs(src, child)?
+                    skip_element_subtree(src, mut cur, child, depth + 1u64)?
+                }
+            }
+            .End => {
+                if !spans_eq(src, child.full_name, tok.full_name) {
+                    fail .MismatchedClosingTag { at: child.tag_at }
+                }
+                return tl
+            }
+            .Eof => fail .UnexpectedEof { at: tok.tag_at },
+        }
+    }
+}
+
+priv fn parse_segment_base(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> SegmentBase fails { DashMpdError } {
+    if depth >= MAX_XML_DEPTH {
+        fail .NestingLimitExceeded { at: tok.tag_at }
+    }
+    let sb: SegmentBase = SegmentBase.new()
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "timescale") {
+            sb.timescale = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "presentationTimeOffset") {
+            sb.presentation_time_offset = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "indexRange") {
+            sb.index_range = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "indexRangeExact") {
+            sb.index_range_exact = .Some(parse_bool_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "availabilityTimeOffset") {
+            sb.availability_time_offset = .Some(parse_f64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "availabilityTimeComplete") {
+            sb.availability_time_complete = .Some(parse_bool_span(src, a.value)?)
+        }
+    }
+    if tok.self_closing {
+        return sb
+    }
+    loop {
+        let child: TagToken = next_tag(src, mut cur, false)?
+        match child.kind {
+            .Start => {
+                if span_eq(src, child.local_name, "Initialization") {
+                    sb.initialization = .Some(parse_initialization(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "RepresentationIndex") {
+                    sb.representation_index = .Some(parse_rep_index(src, mut cur, child, depth + 1u64)?)
+                } else {
+                    validate_tag_attrs(src, child)?
+                    skip_element_subtree(src, mut cur, child, depth + 1u64)?
+                }
+            }
+            .End => {
+                if !spans_eq(src, child.full_name, tok.full_name) {
+                    fail .MismatchedClosingTag { at: child.tag_at }
+                }
+                return sb
+            }
+            .Eof => fail .UnexpectedEof { at: tok.tag_at },
+        }
+    }
+}
+
+priv fn parse_segment_url(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> SegmentUrl fails { DashMpdError } {
+    let su: SegmentUrl = SegmentUrl.new(.None, .None)
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "media") {
+            su.media = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "mediaRange") {
+            su.media_range = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "index") {
+            su.index = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "indexRange") {
+            su.index_range = .Some(decode_xml_span_to_str(src, a.value)?)
+        }
+    }
+    if !tok.self_closing {
+        skip_element_subtree(src, mut cur, tok, depth)?
+    }
+    su
+}
+
+priv fn parse_segment_list(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> SegmentList fails { DashMpdError } {
+    if depth >= MAX_XML_DEPTH {
+        fail .NestingLimitExceeded { at: tok.tag_at }
+    }
+    let sl: SegmentList = SegmentList.new()
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "timescale") {
+            sl.timescale = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "duration") {
+            sl.duration = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "startNumber") {
+            sl.start_number = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "presentationTimeOffset") {
+            sl.presentation_time_offset = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "indexRange") {
+            sl.index_range = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "indexRangeExact") {
+            sl.index_range_exact = .Some(parse_bool_span(src, a.value)?)
+        }
+    }
+    if tok.self_closing {
+        return sl
+    }
+    loop {
+        let child: TagToken = next_tag(src, mut cur, false)?
+        match child.kind {
+            .Start => {
+                if span_eq(src, child.local_name, "SegmentURL") {
+                    sl.segment_urls.push(parse_segment_url(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "Initialization") {
+                    sl.initialization = .Some(parse_initialization(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "SegmentTimeline") {
+                    sl.segment_timeline = .Some(parse_segment_timeline(src, mut cur, child, depth + 1u64)?)
+                } else {
+                    validate_tag_attrs(src, child)?
+                    skip_element_subtree(src, mut cur, child, depth + 1u64)?
+                }
+            }
+            .End => {
+                if !spans_eq(src, child.full_name, tok.full_name) {
+                    fail .MismatchedClosingTag { at: child.tag_at }
+                }
+                return sl
+            }
+            .Eof => fail .UnexpectedEof { at: tok.tag_at },
+        }
+    }
+}
+
+priv fn parse_segment_template(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> SegmentTemplate fails { DashMpdError } {
+    if depth >= MAX_XML_DEPTH {
+        fail .NestingLimitExceeded { at: tok.tag_at }
+    }
+    let st: SegmentTemplate = SegmentTemplate.new()
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "timescale") {
+            st.timescale = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "duration") {
+            st.duration = .Some(parse_f64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "startNumber") {
+            st.start_number = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "endNumber") {
+            st.end_number = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "presentationTimeOffset") {
+            st.presentation_time_offset = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "availabilityTimeOffset") {
+            st.availability_time_offset = .Some(parse_f64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "availabilityTimeComplete") {
+            st.availability_time_complete = .Some(parse_bool_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "initialization") {
+            st.initialization = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "media") {
+            st.media = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "index") {
+            st.index = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "bitstreamSwitching") {
+            st.bitstream_switching = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "indexRange") {
+            st.index_range = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "indexRangeExact") {
+            st.index_range_exact = .Some(parse_bool_span(src, a.value)?)
+        }
+    }
+    if tok.self_closing {
+        return st
+    }
+    loop {
+        let child: TagToken = next_tag(src, mut cur, false)?
+        match child.kind {
+            .Start => {
+                if span_eq(src, child.local_name, "SegmentTimeline") {
+                    st.segment_timeline = .Some(parse_segment_timeline(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "Initialization") {
+                    st.initialization_elem = .Some(parse_initialization(src, mut cur, child, depth + 1u64)?)
+                } else {
+                    validate_tag_attrs(src, child)?
+                    skip_element_subtree(src, mut cur, child, depth + 1u64)?
+                }
+            }
+            .End => {
+                if !spans_eq(src, child.full_name, tok.full_name) {
+                    fail .MismatchedClosingTag { at: child.tag_at }
+                }
+                return st
+            }
+            .Eof => fail .UnexpectedEof { at: tok.tag_at },
+        }
+    }
+}
+
+priv fn parse_event(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> Event fails { DashMpdError } {
+    let ev: Event = Event.new()
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "id") {
+            ev.id = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "presentationTime") {
+            ev.presentation_time = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "duration") {
+            ev.duration = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "messageData") {
+            ev.message_data = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "contentEncoding") {
+            ev.content_encoding = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "value") {
+            ev.value = .Some(decode_xml_span_to_str(src, a.value)?)
+        }
+    }
+    if !tok.self_closing {
+        let txt: str = read_leaf_str(src, mut cur, tok, depth)?
+        if !txt.is_empty() {
+            ev.content = .Some(txt)
+        }
+    }
+    ev
+}
+
+priv fn parse_event_stream(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> EventStream fails { DashMpdError } {
+    if depth >= MAX_XML_DEPTH {
+        fail .NestingLimitExceeded { at: tok.tag_at }
+    }
+    let es: EventStream = EventStream.new("")
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "schemeIdUri") {
+            es.scheme_id_uri = decode_xml_span_to_str(src, a.value)?
+        } else if span_eq(src, a.local_name, "value") {
+            es.value = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "timescale") {
+            es.timescale = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "presentationTimeOffset") {
+            es.presentation_time_offset = .Some(parse_u64_span(src, a.value)?)
+        }
+    }
+    if tok.self_closing {
+        return es
+    }
+    loop {
+        let child: TagToken = next_tag(src, mut cur, false)?
+        match child.kind {
+            .Start => {
+                if span_eq(src, child.local_name, "Event") {
+                    es.events.push(parse_event(src, mut cur, child, depth + 1u64)?)
+                } else {
+                    validate_tag_attrs(src, child)?
+                    skip_element_subtree(src, mut cur, child, depth + 1u64)?
+                }
+            }
+            .End => {
+                if !spans_eq(src, child.full_name, tok.full_name) {
+                    fail .MismatchedClosingTag { at: child.tag_at }
+                }
+                return es
+            }
+            .Eof => fail .UnexpectedEof { at: tok.tag_at },
+        }
+    }
+}
+
+priv fn parse_representation(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> Representation fails { DashMpdError } {
+    if depth >= MAX_XML_DEPTH {
+        fail .NestingLimitExceeded { at: tok.tag_at }
+    }
+    let rep: Representation = Representation.new()
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "id") {
+            rep.id = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "bandwidth") {
+            rep.bandwidth = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "width") {
+            rep.width = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "height") {
+            rep.height = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "frameRate") {
+            rep.frame_rate = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "sar") {
+            rep.sar = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "codecs") {
+            rep.codecs = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "mimeType") {
+            rep.mime_type = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "contentType") {
+            rep.content_type = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "audioSamplingRate") {
+            rep.audio_sampling_rate = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "scanType") {
+            rep.scan_type = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "startWithSAP") {
+            rep.start_with_sap = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "qualityRanking") {
+            rep.quality_ranking = .Some(parse_u8_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "profiles") {
+            rep.profiles = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "lang") {
+            rep.lang = .Some(decode_xml_span_to_str(src, a.value)?)
+        }
+    }
+    if tok.self_closing {
+        return rep
+    }
+    loop {
+        let child: TagToken = next_tag(src, mut cur, false)?
+        match child.kind {
+            .Start => {
+                if span_eq(src, child.local_name, "SegmentTemplate") {
+                    rep.segment_template = .Some(parse_segment_template(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "SegmentBase") {
+                    rep.segment_base = .Some(parse_segment_base(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "SegmentList") {
+                    rep.segment_list = .Some(parse_segment_list(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "BaseURL") {
+                    rep.base_urls.push(parse_base_url(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "AudioChannelConfiguration") {
+                    rep.audio_channel_configuration.push(parse_descriptor_elem(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "ContentProtection") {
+                    rep.content_protection.push(parse_content_protection(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "EssentialProperty") {
+                    rep.essential_properties.push(parse_descriptor_elem(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "SupplementalProperty") {
+                    rep.supplemental_properties.push(parse_descriptor_elem(src, mut cur, child, depth + 1u64)?)
+                } else {
+                    validate_tag_attrs(src, child)?
+                    skip_element_subtree(src, mut cur, child, depth + 1u64)?
+                }
+            }
+            .End => {
+                if !spans_eq(src, child.full_name, tok.full_name) {
+                    fail .MismatchedClosingTag { at: child.tag_at }
+                }
+                return rep
+            }
+            .Eof => fail .UnexpectedEof { at: tok.tag_at },
+        }
+    }
+}
+
+priv fn parse_adaptation_set(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> AdaptationSet fails { DashMpdError } {
+    if depth >= MAX_XML_DEPTH {
+        fail .NestingLimitExceeded { at: tok.tag_at }
+    }
+    let aset: AdaptationSet = AdaptationSet.new()
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "id") {
+            aset.id = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "group") {
+            aset.group = .Some(parse_i64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "mimeType") {
+            aset.mime_type = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "contentType") {
+            aset.content_type = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "lang") {
+            aset.lang = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "codecs") {
+            aset.codecs = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "par") {
+            aset.par = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "sar") {
+            aset.sar = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "frameRate") {
+            aset.frame_rate = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "minFrameRate") {
+            aset.min_frame_rate = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "maxFrameRate") {
+            aset.max_frame_rate = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "minBandwidth") {
+            aset.min_bandwidth = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "maxBandwidth") {
+            aset.max_bandwidth = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "width") {
+            aset.width = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "height") {
+            aset.height = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "minWidth") {
+            aset.min_width = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "maxWidth") {
+            aset.max_width = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "minHeight") {
+            aset.min_height = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "maxHeight") {
+            aset.max_height = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "audioSamplingRate") {
+            aset.audio_sampling_rate = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "scanType") {
+            aset.scan_type = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "segmentAlignment") {
+            aset.segment_alignment = .Some(parse_bool_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "subsegmentAlignment") {
+            aset.subsegment_alignment = .Some(parse_bool_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "bitstreamSwitching") {
+            aset.bitstream_switching = .Some(parse_bool_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "startWithSAP") {
+            aset.start_with_sap = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "subsegmentStartsWithSAP") {
+            aset.subsegment_starts_with_sap = .Some(parse_u64_span(src, a.value)?)
+        } else if span_eq(src, a.local_name, "profiles") {
+            aset.profiles = .Some(decode_xml_span_to_str(src, a.value)?)
+        }
+    }
+    if tok.self_closing {
+        return aset
+    }
+    loop {
+        let child: TagToken = next_tag(src, mut cur, false)?
+        match child.kind {
+            .Start => {
+                if span_eq(src, child.local_name, "Representation") {
+                    aset.representations.push(parse_representation(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "SegmentTemplate") {
+                    aset.segment_template = .Some(parse_segment_template(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "SegmentBase") {
+                    aset.segment_base = .Some(parse_segment_base(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "SegmentList") {
+                    aset.segment_list = .Some(parse_segment_list(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "ContentProtection") {
+                    aset.content_protection.push(parse_content_protection(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "Role") {
+                    aset.roles.push(parse_descriptor_elem(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "Accessibility") {
+                    aset.accessibilities.push(parse_descriptor_elem(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "AudioChannelConfiguration") {
+                    aset.audio_channel_configuration.push(parse_descriptor_elem(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "EssentialProperty") {
+                    aset.essential_properties.push(parse_descriptor_elem(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "SupplementalProperty") {
+                    aset.supplemental_properties.push(parse_descriptor_elem(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "BaseURL") {
+                    aset.base_urls.push(parse_base_url(src, mut cur, child, depth + 1u64)?)
+                } else {
+                    validate_tag_attrs(src, child)?
+                    skip_element_subtree(src, mut cur, child, depth + 1u64)?
+                }
+            }
+            .End => {
+                if !spans_eq(src, child.full_name, tok.full_name) {
+                    fail .MismatchedClosingTag { at: child.tag_at }
+                }
+                return aset
+            }
+            .Eof => fail .UnexpectedEof { at: tok.tag_at },
+        }
+    }
+}
+
+priv fn parse_period(src: [u8], mut cur: XmlCursor, tok: TagToken, depth: u64) -> Period fails { DashMpdError } {
+    if depth >= MAX_XML_DEPTH {
+        fail .NestingLimitExceeded { at: tok.tag_at }
+    }
+    let period: Period = Period.new()
+    let ac: AttrCursor = attr_cursor_of(tok)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "id") {
+            period.id = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "start") {
+            period.start = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "duration") {
+            period.duration = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "bitstreamSwitching") {
+            period.bitstream_switching = .Some(parse_bool_span(src, a.value)?)
+        }
+    }
+    if tok.self_closing {
+        return period
+    }
+    loop {
+        let child: TagToken = next_tag(src, mut cur, false)?
+        match child.kind {
+            .Start => {
+                if span_eq(src, child.local_name, "AdaptationSet") {
+                    period.adaptation_sets.push(parse_adaptation_set(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "BaseURL") {
+                    period.base_urls.push(parse_base_url(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "SegmentTemplate") {
+                    period.segment_template = .Some(parse_segment_template(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "SegmentBase") {
+                    period.segment_base = .Some(parse_segment_base(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "SegmentList") {
+                    period.segment_list = .Some(parse_segment_list(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "EventStream") {
+                    period.event_streams.push(parse_event_stream(src, mut cur, child, depth + 1u64)?)
+                } else if span_eq(src, child.local_name, "ContentProtection") {
+                    period.content_protection.push(parse_content_protection(src, mut cur, child, depth + 1u64)?)
+                } else {
+                    validate_tag_attrs(src, child)?
+                    skip_element_subtree(src, mut cur, child, depth + 1u64)?
+                }
+            }
+            .End => {
+                if !spans_eq(src, child.full_name, tok.full_name) {
+                    fail .MismatchedClosingTag { at: child.tag_at }
+                }
+                return period
+            }
+            .Eof => fail .UnexpectedEof { at: tok.tag_at },
+        }
+    }
+}
+
+/// Parse an ISO/IEC 23009-1 MPEG-DASH `.mpd` XML manifest from raw UTF-8 bytes into an owned `Mpd`.
+pub fn parse_mpd(src: [u8]) -> Mpd fails { DashMpdError } {
+    let cur: XmlCursor = xml_init_cursor(src)?
+    let root: TagToken = next_tag(src, mut cur, false)?
+    if root.kind != .Start {
+        fail .UnexpectedRootElement { at: root.tag_at }
+    }
+    if !span_eq(src, root.local_name, "MPD") {
+        fail .UnexpectedRootElement { at: root.tag_at }
+    }
+
+    let mpd: Mpd = Mpd.new()
+    mpd.xmlns = .None
+    let ac: AttrCursor = attr_cursor_of(root)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.full_name, "xmlns") {
+            mpd.xmlns = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "id") {
+            mpd.id = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "type") {
+            let tv: ByteSpan = trim_span(src, a.value)
+            match MpdType.from_bytes(tv.slice(src)) {
+                .Some(mt) => { mpd.mpd_type = .Some(mt) }
+                .None => fail .MalformedXml { at: a.value.start },
+            }
+        } else if span_eq(src, a.local_name, "profiles") {
+            mpd.profiles = .Some(decode_xml_span_to_str(src, a.value)?)
+        } else if span_eq(src, a.local_name, "mediaPresentationDuration") {
+            mpd.media_presentation_duration = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "minBufferTime") {
+            mpd.min_buffer_time = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "minimumUpdatePeriod") {
+            mpd.minimum_update_period = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "availabilityStartTime") {
+            mpd.availability_start_time = .Some(parse_iso8601_datetime_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "availabilityEndTime") {
+            mpd.availability_end_time = .Some(parse_iso8601_datetime_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "publishTime") {
+            mpd.publish_time = .Some(parse_iso8601_datetime_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "timeShiftBufferDepth") {
+            mpd.time_shift_buffer_depth = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "suggestedPresentationDelay") {
+            mpd.suggested_presentation_delay = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "maxSegmentDuration") {
+            mpd.max_segment_duration = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "maxSubsegmentDuration") {
+            mpd.max_subsegment_duration = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        }
+    }
+
+    if !root.self_closing {
+        loop {
+            let child: TagToken = next_tag(src, mut cur, false)?
+            match child.kind {
+                .Start => {
+                    if span_eq(src, child.local_name, "Period") {
+                        mpd.periods.push(parse_period(src, mut cur, child, 1u64)?)
+                    } else if span_eq(src, child.local_name, "BaseURL") {
+                        mpd.base_urls.push(parse_base_url(src, mut cur, child, 1u64)?)
+                    } else if span_eq(src, child.local_name, "ProgramInformation") {
+                        mpd.program_information.push(parse_program_info(src, mut cur, child, 1u64)?)
+                    } else if span_eq(src, child.local_name, "UTCTiming") {
+                        mpd.utc_timing.push(parse_descriptor_elem(src, mut cur, child, 1u64)?)
+                    } else if span_eq(src, child.local_name, "Location") {
+                        validate_tag_attrs(src, child)?
+                        mpd.locations.push(read_leaf_str(src, mut cur, child, 1u64)?)
+                    } else if span_eq(src, child.local_name, "ContentProtection") {
+                        mpd.content_protection.push(parse_content_protection(src, mut cur, child, 1u64)?)
+                    } else {
+                        validate_tag_attrs(src, child)?
+                        skip_element_subtree(src, mut cur, child, 1u64)?
+                    }
+                }
+                .End => {
+                    if !spans_eq(src, child.full_name, root.full_name) {
+                        fail .MismatchedClosingTag { at: child.tag_at }
+                    }
+                    break
+                }
+                .Eof => fail .UnexpectedEof { at: root.tag_at },
+            }
+        }
+    }
+
+    // Ensure no stray second root element after `</MPD>`
+    let tail: TagToken = next_tag(src, mut cur, false)?
+    if tail.kind != .Eof {
+        fail .MalformedXml { at: tail.tag_at }
+    }
+    mpd
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Streaming Summary Scanner (`scan_mpd_summary`)
+// ---------------------------------------------------------------------------
+
+/// Scan an MPEG-DASH `.mpd` XML buffer in a single streaming pass with **0 heap allocations**
+/// (proven via `@budget(max_heap_allocs: 0)`), validating XML nesting, durations, datetimes,
+/// and numeric attributes while computing a complete `MpdSummary`.
+pub fn scan_mpd_summary(src: [u8]) -> MpdSummary fails { DashMpdError } {
+    let cur: XmlCursor = xml_init_cursor(src)?
+    let root: TagToken = next_tag(src, mut cur, false)?
+    if root.kind != .Start || !span_eq(src, root.local_name, "MPD") {
+        fail .UnexpectedRootElement { at: root.tag_at }
+    }
+
+    let out: MpdSummary = MpdSummary {
+        mpd_type: .None,
+        media_presentation_duration: .None,
+        min_buffer_time: .None,
+        minimum_update_period: .None,
+        time_shift_buffer_depth: .None,
+        suggested_presentation_delay: .None,
+        max_segment_duration: .None,
+        availability_start_time: .None,
+        availability_end_time: .None,
+        publish_time: .None,
+        period_count: 0u64,
+        adaptation_set_count: 0u64,
+        representation_count: 0u64,
+        video_adaptation_count: 0u64,
+        audio_adaptation_count: 0u64,
+        subtitle_adaptation_count: 0u64,
+        content_protection_count: 0u64,
+        segment_template_count: 0u64,
+        segment_timeline_entry_count: 0u64,
+        segment_timeline_total_segments: 0u64,
+        segment_base_count: 0u64,
+        segment_list_count: 0u64,
+        segment_url_count: 0u64,
+        event_stream_count: 0u64,
+        event_count: 0u64,
+        base_url_count: 0u64,
+        utc_timing_count: 0u64,
+        min_bandwidth: 0u64,
+        max_bandwidth: 0u64,
+        max_width: 0u64,
+        max_height: 0u64,
+    }
+
+    let ac: AttrCursor = attr_cursor_of(root)
+    loop {
+        let .Some(a) = next_attr(src, mut ac)? else { break }
+        if span_eq(src, a.local_name, "type") {
+            let tv: ByteSpan = trim_span(src, a.value)
+            match MpdType.from_bytes(tv.slice(src)) {
+                .Some(mt) => { out.mpd_type = .Some(mt) }
+                .None => fail .MalformedXml { at: a.value.start },
+            }
+        } else if span_eq(src, a.local_name, "mediaPresentationDuration") {
+            out.media_presentation_duration = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "minBufferTime") {
+            out.min_buffer_time = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "minimumUpdatePeriod") {
+            out.minimum_update_period = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "timeShiftBufferDepth") {
+            out.time_shift_buffer_depth = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "suggestedPresentationDelay") {
+            out.suggested_presentation_delay = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "maxSegmentDuration") {
+            out.max_segment_duration = .Some(parse_iso8601_duration_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "availabilityStartTime") {
+            out.availability_start_time = .Some(parse_iso8601_datetime_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "availabilityEndTime") {
+            out.availability_end_time = .Some(parse_iso8601_datetime_at(a.value.slice(src), a.value.start)?)
+        } else if span_eq(src, a.local_name, "publishTime") {
+            out.publish_time = .Some(parse_iso8601_datetime_at(a.value.slice(src), a.value.start)?)
+        }
+    }
+
+    if root.self_closing {
+        let tail: TagToken = next_tag(src, mut cur, false)?
+        if tail.kind != .Eof {
+            fail .MalformedXml { at: tail.tag_at }
+        }
+        return out
+    }
+
+    // Explicit fixed-size tag stack (0 heap allocations)
+    let stack: [ByteSpan; 64] = [ByteSpan.empty(); 64]
+    stack[0u64] = root.full_name
+    let depth: u64 = 1u64
+
+    while depth > 0u64 {
+        let tok: TagToken = next_tag(src, mut cur, true)?
+        match tok.kind {
+            .Start => {
+                let loc: ByteSpan = tok.local_name
+                if loc.len() == 1u64 && src[loc.start] == 83u8 {
+                    // `<S t d r/>`
+                    let sac: AttrCursor = attr_cursor_of(tok)
+                    let rep_r: i64 = 0i64
+                    loop {
+                        let .Some(a) = next_attr(src, mut sac)? else { break }
+                        if a.local_name.len() == 1u64 {
+                            let c: u8 = src[a.local_name.start]
+                            if c == 100u8 || c == 116u8 || c == 110u8 || c == 107u8 {
+                                let _ = parse_u64_span(src, a.value)?
+                            } else if c == 114u8 {
+                                rep_r = parse_i64_span(src, a.value)?
+                            }
+                        }
+                    }
+                    out.segment_timeline_entry_count += 1u64
+                    let add_segs: u64 = if rep_r >= 0i64 {
+                        checked_add_u64(rep_r.to_u64(), 1u64)?
+                    } else {
+                        1u64
+                    }
+                    out.segment_timeline_total_segments = checked_add_u64(out.segment_timeline_total_segments, add_segs)?
+                } else if span_eq(src, loc, "Period") {
+                    out.period_count += 1u64
+                    let pac: AttrCursor = attr_cursor_of(tok)
+                    loop {
+                        let .Some(a) = next_attr(src, mut pac)? else { break }
+                        if span_eq(src, a.local_name, "start") || span_eq(src, a.local_name, "duration") {
+                            let _ = parse_iso8601_duration_at(a.value.slice(src), a.value.start)?
+                        } else if span_eq(src, a.local_name, "bitstreamSwitching") {
+                            let _ = parse_bool_span(src, a.value)?
+                        }
+                    }
+                } else if span_eq(src, loc, "AdaptationSet") {
+                    out.adaptation_set_count += 1u64
+                    let aac: AttrCursor = attr_cursor_of(tok)
+                    let is_vid: bool = false
+                    let is_aud: bool = false
+                    let is_sub: bool = false
+                    loop {
+                        let .Some(a) = next_attr(src, mut aac)? else { break }
+                        if span_eq(src, a.local_name, "contentType") {
+                            if span_eq(src, a.value, "video") {
+                                is_vid = true
+                            } else if span_eq(src, a.value, "audio") {
+                                is_aud = true
+                            } else if span_eq(src, a.value, "text") {
+                                is_sub = true
+                            }
+                        } else if span_eq(src, a.local_name, "mimeType") {
+                            let mt: [u8] = a.value.slice(src)
+                            if bytes_starts_with(mt, "video/") {
+                                is_vid = true
+                            } else if bytes_starts_with(mt, "audio/") {
+                                is_aud = true
+                            } else if is_subtitle_mime_bytes(mt) {
+                                is_sub = true
+                            }
+                        } else if span_eq(src, a.local_name, "codecs") {
+                            let cs: [u8] = a.value.slice(src)
+                            if is_audio_codec_bytes(cs) {
+                                is_aud = true
+                            } else if is_subtitle_codec_bytes(cs) {
+                                is_sub = true
+                            }
+                        } else if span_eq(src, a.local_name, "maxWidth") {
+                            let mw: u64 = parse_u64_span(src, a.value)?
+                            if mw > out.max_width {
+                                out.max_width = mw
+                            }
+                        } else if span_eq(src, a.local_name, "maxHeight") {
+                            let mh: u64 = parse_u64_span(src, a.value)?
+                            if mh > out.max_height {
+                                out.max_height = mh
+                            }
+                        }
+                    }
+                    if is_aud {
+                        out.audio_adaptation_count += 1u64
+                    } else if is_sub {
+                        out.subtitle_adaptation_count += 1u64
+                    } else if is_vid {
+                        out.video_adaptation_count += 1u64
+                    }
+                } else if span_eq(src, loc, "Representation") {
+                    out.representation_count += 1u64
+                    let rac: AttrCursor = attr_cursor_of(tok)
+                    loop {
+                        let .Some(a) = next_attr(src, mut rac)? else { break }
+                        if span_eq(src, a.local_name, "bandwidth") {
+                            let bw: u64 = parse_u64_span(src, a.value)?
+                            if out.min_bandwidth == 0u64 || bw < out.min_bandwidth {
+                                out.min_bandwidth = bw
+                            }
+                            if bw > out.max_bandwidth {
+                                out.max_bandwidth = bw
+                            }
+                        } else if span_eq(src, a.local_name, "width") {
+                            let w: u64 = parse_u64_span(src, a.value)?
+                            if w > out.max_width {
+                                out.max_width = w
+                            }
+                        } else if span_eq(src, a.local_name, "height") {
+                            let h: u64 = parse_u64_span(src, a.value)?
+                            if h > out.max_height {
+                                out.max_height = h
+                            }
+                        }
+                    }
+                } else if span_eq(src, loc, "ContentProtection") {
+                    out.content_protection_count += 1u64
+                    validate_tag_attrs(src, tok)?
+                } else if span_eq(src, loc, "SegmentTemplate") {
+                    out.segment_template_count += 1u64
+                    validate_tag_attrs(src, tok)?
+                } else if span_eq(src, loc, "SegmentBase") {
+                    out.segment_base_count += 1u64
+                    validate_tag_attrs(src, tok)?
+                } else if span_eq(src, loc, "SegmentList") {
+                    out.segment_list_count += 1u64
+                    validate_tag_attrs(src, tok)?
+                } else if span_eq(src, loc, "SegmentURL") {
+                    out.segment_url_count += 1u64
+                    validate_tag_attrs(src, tok)?
+                } else if span_eq(src, loc, "EventStream") {
+                    out.event_stream_count += 1u64
+                    validate_tag_attrs(src, tok)?
+                } else if span_eq(src, loc, "Event") {
+                    out.event_count += 1u64
+                    validate_tag_attrs(src, tok)?
+                } else if span_eq(src, loc, "BaseURL") {
+                    out.base_url_count += 1u64
+                    validate_tag_attrs(src, tok)?
+                } else if span_eq(src, loc, "UTCTiming") {
+                    out.utc_timing_count += 1u64
+                    validate_tag_attrs(src, tok)?
+                } else {
+                    validate_tag_attrs(src, tok)?
+                }
+
+                if !tok.self_closing {
+                    if depth >= MAX_XML_DEPTH {
+                        fail .NestingLimitExceeded { at: tok.tag_at }
+                    }
+                    stack[depth] = tok.full_name
+                    depth += 1u64
+                }
+            }
+            .End => {
+                let expected: ByteSpan = stack[depth - 1u64]
+                if !spans_eq(src, tok.full_name, expected) {
+                    fail .MismatchedClosingTag { at: tok.tag_at }
+                }
+                depth -= 1u64
+            }
+            .Eof => fail .UnexpectedEof { at: root.tag_at },
+        }
+    }
+
+    let tail: TagToken = next_tag(src, mut cur, false)?
+    if tail.kind != .Eof {
+        fail .MalformedXml { at: tail.tag_at }
+    }
+    out
+}

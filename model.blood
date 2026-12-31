@@ -1,0 +1,1238 @@
+/// Complete ISO/IEC 23009-1 MPEG-DASH `.mpd` data model, DRM classification,
+/// media adaptation classification, `SegmentTimeline` repeat resolver (`r >= 0` and
+/// `r == -1`), and zero-allocation ISO/IEC 23009-1 §5.3.9.4.4 segment URL template
+/// expander (`$RepresentationID$`, `$Number%0Nd$`, `$Time$`, `$Bandwidth$`, `$$`).
+namespace dash_mpd
+
+// ---------------------------------------------------------------------------
+// Core Enumerations
+// ---------------------------------------------------------------------------
+
+/// Presentation type of an MPD manifest (`MPD@type`).
+@derive(Copy, Eq, Show)
+pub enum MpdType {
+    /// Video-on-demand (VOD) static manifest whose segments are fixed.
+    Static
+    /// Live / dynamic manifest whose segments become available over time.
+    Dynamic
+}
+
+/// Canonical XML string representation (`"static"` or `"dynamic"`).
+@inline(always)
+pub fn MpdType.as_str(t: MpdType) -> str {
+    match t {
+        .Static => "static",
+        .Dynamic => "dynamic",
+    }
+}
+
+/// Parse `MpdType` from an ASCII byte slice (`"static"` or `"dynamic"`).
+@inline(always)
+pub fn MpdType.from_bytes(b: [u8]) -> Option<MpdType> {
+    if bytes_eq(b, "static") {
+        .Some(.Static)
+    } else if bytes_eq(b, "dynamic") {
+        .Some(.Dynamic)
+    } else {
+        .None
+    }
+}
+
+/// Subtitle container / format classification for an `AdaptationSet`.
+@derive(Copy, Eq, Show)
+pub enum SubtitleFormat {
+    Vtt
+    Ttml
+    Sami
+    Wvtt
+    Stpp
+    Ttxt
+    Eia608
+    Unknown
+}
+
+// ---------------------------------------------------------------------------
+// Descriptors, Metadata, BaseURL, DRM ContentProtection
+// ---------------------------------------------------------------------------
+
+/// Generic ISO/IEC 23009-1 `DescriptorType` (`Role`, `Accessibility`,
+/// `AudioChannelConfiguration`, `UTCTiming`, `EssentialProperty`, `SupplementalProperty`).
+@derive(Eq, Show)
+pub struct Descriptor {
+    pub id: Option<str>
+    pub scheme_id_uri: str
+    pub value: Option<str>
+}
+
+priv fn clone_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+/// Construct a `Descriptor` with `scheme_id_uri` and optional `value`.
+pub fn Descriptor.new(scheme_id_uri: str, value: Option<str>) -> Descriptor {
+    Descriptor { id: .None, scheme_id_uri: scheme_id_uri.clone(), value: clone_opt_str(value) }
+}
+
+/// Base URL element (`<BaseURL>`), valid at `MPD`, `Period`, `AdaptationSet`, or `Representation`.
+@derive(Eq, Show)
+pub struct BaseUrl {
+    pub url: str
+    pub service_location: Option<str>
+    pub byte_range: Option<str>
+    pub availability_time_offset: Option<f64>
+    pub availability_time_complete: Option<bool>
+    pub time_shift_buffer_depth: Option<IsoDuration>
+    pub priority: Option<u64>
+    pub weight: Option<i64>
+}
+
+/// Construct a plain `BaseUrl` from a URL string.
+pub fn BaseUrl.new(url: str) -> BaseUrl {
+    BaseUrl {
+        url: url.clone(),
+        service_location: .None,
+        byte_range: .None,
+        availability_time_offset: .None,
+        availability_time_complete: .None,
+        time_shift_buffer_depth: .None,
+        priority: .None,
+        weight: .None,
+    }
+}
+
+/// Descriptive program metadata (`<ProgramInformation>`).
+@derive(Eq, Show)
+pub struct ProgramInformation {
+    pub lang: Option<str>
+    pub more_information_url: Option<str>
+    pub title: Option<str>
+    pub source: Option<str>
+    pub copyright: Option<str>
+}
+
+/// Construct an empty `ProgramInformation`.
+pub fn ProgramInformation.new() -> ProgramInformation {
+    ProgramInformation {
+        lang: .None,
+        more_information_url: .None,
+        title: .None,
+        source: .None,
+        copyright: .None,
+    }
+}
+
+/// DRM / encryption declaration (`<ContentProtection>`): CENC, Widevine, PlayReady, ClearKey, etc.
+@derive(Eq, Show)
+pub struct ContentProtection {
+    pub scheme_id_uri: str
+    pub value: Option<str>
+    pub id: Option<str>
+    pub robustness: Option<str>
+    pub ref_id: Option<str>
+    pub ref_attr: Option<str>
+    /// Common Encryption default Key ID (`@cenc:default_KID` / `@default_KID`).
+    pub default_kid: Option<str>
+    /// Base64 PSSH boxes (`<cenc:pssh>` / `<pssh>`).
+    pub pssh: Vec<str>
+    /// Microsoft PlayReady header object (`<mspr:pro>` / `<pro>`).
+    pub mspr_pro: Option<str>
+    /// DASH-IF license acquisition URL (`<dashif:laurl>` / `<laurl>`).
+    pub laurl: Option<str>
+    /// Legacy ClearKey license acquisition URL (`<clearkey:Laurl>` / `<Laurl>`).
+    pub clearkey_laurl: Option<str>
+}
+
+/// Construct a `ContentProtection` with `scheme_id_uri` and optional `value`.
+pub fn ContentProtection.new(scheme_id_uri: str, value: Option<str>) -> ContentProtection {
+    ContentProtection {
+        scheme_id_uri: scheme_id_uri.clone(),
+        value: clone_opt_str(value),
+        id: .None,
+        robustness: .None,
+        ref_id: .None,
+        ref_attr: .None,
+        default_kid: .None,
+        pssh: [],
+        mspr_pro: .None,
+        laurl: .None,
+        clearkey_laurl: .None,
+    }
+}
+
+/// Identify the DRM system name for `cp` (matching `dash-mpd-core::content_protection_type`).
+pub fn ContentProtection.drm_system_name(cp: ContentProtection) -> str {
+    if cp.value is .Some(v) {
+        if bytes_eq(v, "cenc") {
+            return "cenc"
+        }
+        if bytes_eq(v, "Widevine") {
+            return "Widevine"
+        }
+        if bytes_eq(v, "MSPR 2.0") {
+            return "PlayReady"
+        }
+    }
+    let uri: [u8] = cp.scheme_id_uri
+    if bytes_eq_ignore_ascii_case(uri, "urn:mpeg:dash:mp4protection:2011") {
+        return "cenc"
+    }
+    if bytes_eq_ignore_ascii_case(uri, "urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed") {
+        return "Widevine"
+    }
+    if bytes_eq_ignore_ascii_case(uri, "urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95") {
+        return "PlayReady"
+    }
+    if bytes_eq_ignore_ascii_case(uri, "urn:uuid:94ce86fb-07ff-4f43-adb8-93d2fa968ca2") {
+        return "FairPlay"
+    }
+    if bytes_eq_ignore_ascii_case(uri, "urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e") {
+        return "ClearKey"
+    }
+    if bytes_eq_ignore_ascii_case(uri, "urn:uuid:3ea8778f-7742-4bf9-b18b-e834b2acbd47") {
+        return "Clear Key AES-128"
+    }
+    if bytes_eq_ignore_ascii_case(uri, "urn:uuid:be58615b-19c4-4684-88b3-c8c57e99e957") {
+        return "Clear Key SAMPLE-AES"
+    }
+    if bytes_eq_ignore_ascii_case(uri, "urn:uuid:5e629af5-38da-4063-8977-97ffbd9902d4") {
+        return "Marlin"
+    }
+    if bytes_eq_ignore_ascii_case(uri, "urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b") {
+        return "W3C Common PSSH box"
+    }
+    if bytes_eq_ignore_ascii_case(uri, "urn:mpeg:dash:sea:2012") {
+        return "SEA"
+    }
+    "<unknown>"
+}
+
+// ---------------------------------------------------------------------------
+// Segment Addressing: SegmentTimeline, SegmentTemplate, SegmentBase, SegmentList
+// ---------------------------------------------------------------------------
+
+/// Single `<S t="..." d="..." r="..."/>` entry inside `<SegmentTimeline>`.
+@derive(Copy, Eq, Show)
+pub struct TimelineEntry {
+    /// Optional explicit start time in `@timescale` units.
+    pub t: Option<u64>
+    /// Segment duration in `@timescale` units.
+    pub d: u64
+    /// Optional repeat count (`r >= 0` repeats `r` additional times, total `r + 1`;
+    /// `r < 0` e.g. `-1` repeats until next `<S@t>` or period end).
+    pub r: Option<i64>
+    /// Optional explicit segment number `@n`.
+    pub n: Option<u64>
+    /// Optional `@k` count (ISO/IEC 23009-1 5th edition).
+    pub k: Option<u64>
+}
+
+/// Construct a `TimelineEntry` with `(t, d, r)`.
+@inline(always)
+pub fn TimelineEntry.new(t: Option<u64>, d: u64, r: Option<i64>) -> TimelineEntry {
+    TimelineEntry { t, d, r, n: .None, k: .None }
+}
+
+/// Concrete media segment expanded from a `<SegmentTimeline>`.
+@derive(Copy, Eq, Show)
+pub struct ResolvedSegment {
+    /// 1-based (or `@startNumber`-based) segment number (`$Number$`).
+    pub number: u64
+    /// Segment start presentation time in `@timescale` units (`$Time$`).
+    pub start_time: u64
+    /// Segment duration in `@timescale` units.
+    pub duration: u64
+}
+
+/// `<SegmentTimeline>` containing a sequence of `<S>` entries.
+@derive(Eq, Show)
+pub struct SegmentTimeline {
+    pub entries: Vec<TimelineEntry>
+}
+
+/// Construct an empty `SegmentTimeline`.
+pub fn SegmentTimeline.new() -> SegmentTimeline {
+    SegmentTimeline { entries: [] }
+}
+
+/// Expand all `<S>` entries in `tl` into concrete `ResolvedSegment`s.
+///
+/// Follows ISO/IEC 23009-1 §5.3.9.6:
+/// - Tracks running `cur_time` (initialized to `0` or overridden whenever `entry.t` is `.Some`).
+/// - Positive `r` yields `r + 1` contiguous segments of duration `d`.
+/// - Negative `r` (`r < 0`, typically `-1`) repeats until the next entry's explicit `@t` (if present),
+///   or until `period_duration_ticks` (if provided). Fails with `InvalidSegmentTimeline` if `d == 0`
+///   during negative repeat or if neither a subsequent `@t` nor `period_duration_ticks` bounds `-1`.
+/// - Caps output at `max_segments` (`0` = default safety limit `1_000_000`) to prevent DoS from huge `r`.
+pub fn SegmentTimeline.resolve_segments(
+    tl: SegmentTimeline,
+    start_number: u64,
+    period_duration_ticks: Option<u64>,
+    max_segments: u64,
+) -> Vec<ResolvedSegment> fails { DashMpdError } {
+    let limit: u64 = if max_segments == 0u64 { 1_000_000u64 } else { max_segments }
+    let n_entries: u64 = tl.entries.len()
+    let out: Vec<ResolvedSegment> = Vec.with_capacity<ResolvedSegment>(n_entries)
+    let cur_time: u64 = 0u64
+    let cur_num: u64 = start_number
+    let idx: u64 = 0u64
+
+    while idx < n_entries {
+        let e: TimelineEntry = tl.entries[idx]
+        if e.t is .Some(tv) {
+            cur_time = tv
+        }
+        if e.n is .Some(nv) {
+            cur_num = nv
+        }
+        let repeat_raw: i64 = match e.r {
+            .Some(rv) => rv,
+            .None => 0i64,
+        }
+        if repeat_raw >= 0i64 {
+            let count: u64 = checked_add_u64(repeat_raw.to_u64(), 1u64)?
+            if count > limit || out.len() > limit - count {
+                fail .InvalidSegmentTimeline { at: idx }
+            }
+            let ri: u64 = 0u64
+            while ri < count {
+                out.push(ResolvedSegment {
+                    number: cur_num,
+                    start_time: cur_time,
+                    duration: e.d,
+                })
+                cur_num = checked_add_u64(cur_num, 1u64)?
+                cur_time = checked_add_u64(cur_time, e.d)?
+                ri += 1u64
+            }
+        } else {
+            // Negative `r` (e.g. `r = -1`): repeat until next explicit `S@t` or period end.
+            if e.d == 0u64 {
+                fail .InvalidSegmentTimeline { at: idx }
+            }
+            let end_time: u64 = if idx + 1u64 < n_entries {
+                match tl.entries[idx + 1u64].t {
+                    .Some(next_t) => next_t,
+                    .None => match period_duration_ticks {
+                        .Some(pt) => pt,
+                        .None => fail .InvalidSegmentTimeline { at: idx },
+                    },
+                }
+            } else {
+                match period_duration_ticks {
+                    .Some(pt) => pt,
+                    .None => fail .InvalidSegmentTimeline { at: idx },
+                }
+            }
+            while cur_time < end_time {
+                if out.len() >= limit {
+                    fail .InvalidSegmentTimeline { at: idx }
+                }
+                out.push(ResolvedSegment {
+                    number: cur_num,
+                    start_time: cur_time,
+                    duration: e.d,
+                })
+                cur_num = checked_add_u64(cur_num, 1u64)?
+                cur_time = checked_add_u64(cur_time, e.d)?
+            }
+        }
+        idx += 1u64
+    }
+    out
+}
+
+/// Initialization segment locator (`<Initialization sourceURL="..." range="..."/>`).
+@derive(Eq, Show)
+pub struct Initialization {
+    pub source_url: Option<str>
+    pub range: Option<str>
+}
+
+/// Representation index locator (`<RepresentationIndex sourceURL="..." range="..."/>`).
+@derive(Eq, Show)
+pub struct RepresentationIndex {
+    pub source_url: Option<str>
+    pub range: Option<str>
+}
+
+/// `<SegmentBase>` element (single-file indexed media / byte-range addressing).
+@derive(Eq, Show)
+pub struct SegmentBase {
+    pub timescale: Option<u64>
+    pub presentation_time_offset: Option<u64>
+    pub index_range: Option<str>
+    pub index_range_exact: Option<bool>
+    pub availability_time_offset: Option<f64>
+    pub availability_time_complete: Option<bool>
+    pub initialization: Option<Initialization>
+    pub representation_index: Option<RepresentationIndex>
+}
+
+/// Construct an empty `SegmentBase`.
+pub fn SegmentBase.new() -> SegmentBase {
+    SegmentBase {
+        timescale: .None,
+        presentation_time_offset: .None,
+        index_range: .None,
+        index_range_exact: .None,
+        availability_time_offset: .None,
+        availability_time_complete: .None,
+        initialization: .None,
+        representation_index: .None,
+    }
+}
+
+/// Single media segment URL entry (`<SegmentURL>` inside `<SegmentList>`).
+@derive(Eq, Show)
+pub struct SegmentUrl {
+    pub media: Option<str>
+    pub media_range: Option<str>
+    pub index: Option<str>
+    pub index_range: Option<str>
+}
+
+/// Construct a `SegmentUrl` with media URI and optional byte range.
+pub fn SegmentUrl.new(media: Option<str>, media_range: Option<str>) -> SegmentUrl {
+    SegmentUrl {
+        media: clone_opt_str(media),
+        media_range: clone_opt_str(media_range),
+        index: .None,
+        index_range: .None,
+    }
+}
+
+/// `<SegmentList>` containing explicit `<SegmentURL>` entries.
+@derive(Eq, Show)
+pub struct SegmentList {
+    pub timescale: Option<u64>
+    pub duration: Option<u64>
+    pub start_number: Option<u64>
+    pub presentation_time_offset: Option<u64>
+    pub index_range: Option<str>
+    pub index_range_exact: Option<bool>
+    pub initialization: Option<Initialization>
+    pub segment_timeline: Option<SegmentTimeline>
+    pub segment_urls: Vec<SegmentUrl>
+}
+
+/// Construct an empty `SegmentList`.
+pub fn SegmentList.new() -> SegmentList {
+    SegmentList {
+        timescale: .None,
+        duration: .None,
+        start_number: .None,
+        presentation_time_offset: .None,
+        index_range: .None,
+        index_range_exact: .None,
+        initialization: .None,
+        segment_timeline: .None,
+        segment_urls: [],
+    }
+}
+
+/// `<SegmentTemplate>` defining URL templates (`$RepresentationID$`, `$Number$`, `$Time$`,
+/// `$Bandwidth$`) and optional `<SegmentTimeline>`.
+@derive(Eq, Show)
+pub struct SegmentTemplate {
+    pub timescale: Option<u64>
+    pub duration: Option<f64>
+    pub start_number: Option<u64>
+    pub end_number: Option<u64>
+    pub presentation_time_offset: Option<u64>
+    pub availability_time_offset: Option<f64>
+    pub availability_time_complete: Option<bool>
+    pub initialization: Option<str>
+    pub media: Option<str>
+    pub index: Option<str>
+    pub bitstream_switching: Option<str>
+    pub index_range: Option<str>
+    pub index_range_exact: Option<bool>
+    pub initialization_elem: Option<Initialization>
+    pub segment_timeline: Option<SegmentTimeline>
+}
+
+/// Construct an empty `SegmentTemplate`.
+pub fn SegmentTemplate.new() -> SegmentTemplate {
+    SegmentTemplate {
+        timescale: .None,
+        duration: .None,
+        start_number: .None,
+        end_number: .None,
+        presentation_time_offset: .None,
+        availability_time_offset: .None,
+        availability_time_complete: .None,
+        initialization: .None,
+        media: .None,
+        index: .None,
+        bitstream_switching: .None,
+        index_range: .None,
+        index_range_exact: .None,
+        initialization_elem: .None,
+        segment_timeline: .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Events, Representation, AdaptationSet, Period, MPD
+// ---------------------------------------------------------------------------
+
+/// Synchronized event inside an `<EventStream>`.
+@derive(Eq, Show)
+pub struct Event {
+    pub id: Option<str>
+    pub presentation_time: Option<u64>
+    pub duration: Option<u64>
+    pub message_data: Option<str>
+    pub content_encoding: Option<str>
+    pub value: Option<str>
+    pub content: Option<str>
+}
+
+/// Construct an empty `Event`.
+pub fn Event.new() -> Event {
+    Event {
+        id: .None,
+        presentation_time: .None,
+        duration: .None,
+        message_data: .None,
+        content_encoding: .None,
+        value: .None,
+        content: .None,
+    }
+}
+
+/// `<EventStream>` carrying timed application/SCTE events within a `Period`.
+@derive(Eq, Show)
+pub struct EventStream {
+    pub scheme_id_uri: str
+    pub value: Option<str>
+    pub timescale: Option<u64>
+    pub presentation_time_offset: Option<u64>
+    pub events: Vec<Event>
+}
+
+/// Construct an empty `EventStream`.
+pub fn EventStream.new(scheme_id_uri: str) -> EventStream {
+    EventStream {
+        scheme_id_uri: scheme_id_uri.clone(),
+        value: .None,
+        timescale: .None,
+        presentation_time_offset: .None,
+        events: [],
+    }
+}
+
+/// `<Representation>` — a single encoded media bitrate/resolution variant.
+@derive(Eq, Show)
+pub struct Representation {
+    pub id: Option<str>
+    pub bandwidth: Option<u64>
+    pub width: Option<u64>
+    pub height: Option<u64>
+    pub frame_rate: Option<str>
+    pub sar: Option<str>
+    pub codecs: Option<str>
+    pub mime_type: Option<str>
+    pub content_type: Option<str>
+    pub audio_sampling_rate: Option<str>
+    pub scan_type: Option<str>
+    pub start_with_sap: Option<u64>
+    pub quality_ranking: Option<u8>
+    pub profiles: Option<str>
+    pub lang: Option<str>
+    pub base_urls: Vec<BaseUrl>
+    pub content_protection: Vec<ContentProtection>
+    pub audio_channel_configuration: Vec<Descriptor>
+    pub essential_properties: Vec<Descriptor>
+    pub supplemental_properties: Vec<Descriptor>
+    pub segment_base: Option<SegmentBase>
+    pub segment_list: Option<SegmentList>
+    pub segment_template: Option<SegmentTemplate>
+}
+
+/// Construct an empty `Representation`.
+pub fn Representation.new() -> Representation {
+    Representation {
+        id: .None,
+        bandwidth: .None,
+        width: .None,
+        height: .None,
+        frame_rate: .None,
+        sar: .None,
+        codecs: .None,
+        mime_type: .None,
+        content_type: .None,
+        audio_sampling_rate: .None,
+        scan_type: .None,
+        start_with_sap: .None,
+        quality_ranking: .None,
+        profiles: .None,
+        lang: .None,
+        base_urls: [],
+        content_protection: [],
+        audio_channel_configuration: [],
+        essential_properties: [],
+        supplemental_properties: [],
+        segment_base: .None,
+        segment_list: .None,
+        segment_template: .None,
+    }
+}
+
+/// `<AdaptationSet>` — group of interchangeable `Representation`s for one media component.
+@derive(Eq, Show)
+pub struct AdaptationSet {
+    pub id: Option<str>
+    pub group: Option<i64>
+    pub mime_type: Option<str>
+    pub content_type: Option<str>
+    pub lang: Option<str>
+    pub codecs: Option<str>
+    pub par: Option<str>
+    pub sar: Option<str>
+    pub frame_rate: Option<str>
+    pub min_frame_rate: Option<str>
+    pub max_frame_rate: Option<str>
+    pub min_bandwidth: Option<u64>
+    pub max_bandwidth: Option<u64>
+    pub width: Option<u64>
+    pub height: Option<u64>
+    pub min_width: Option<u64>
+    pub max_width: Option<u64>
+    pub min_height: Option<u64>
+    pub max_height: Option<u64>
+    pub audio_sampling_rate: Option<str>
+    pub scan_type: Option<str>
+    pub segment_alignment: Option<bool>
+    pub subsegment_alignment: Option<bool>
+    pub bitstream_switching: Option<bool>
+    pub start_with_sap: Option<u64>
+    pub subsegment_starts_with_sap: Option<u64>
+    pub profiles: Option<str>
+    pub base_urls: Vec<BaseUrl>
+    pub content_protection: Vec<ContentProtection>
+    pub roles: Vec<Descriptor>
+    pub accessibilities: Vec<Descriptor>
+    pub audio_channel_configuration: Vec<Descriptor>
+    pub essential_properties: Vec<Descriptor>
+    pub supplemental_properties: Vec<Descriptor>
+    pub segment_base: Option<SegmentBase>
+    pub segment_list: Option<SegmentList>
+    pub segment_template: Option<SegmentTemplate>
+    pub representations: Vec<Representation>
+}
+
+/// Construct an empty `AdaptationSet`.
+pub fn AdaptationSet.new() -> AdaptationSet {
+    AdaptationSet {
+        id: .None,
+        group: .None,
+        mime_type: .None,
+        content_type: .None,
+        lang: .None,
+        codecs: .None,
+        par: .None,
+        sar: .None,
+        frame_rate: .None,
+        min_frame_rate: .None,
+        max_frame_rate: .None,
+        min_bandwidth: .None,
+        max_bandwidth: .None,
+        width: .None,
+        height: .None,
+        min_width: .None,
+        max_width: .None,
+        min_height: .None,
+        max_height: .None,
+        audio_sampling_rate: .None,
+        scan_type: .None,
+        segment_alignment: .None,
+        subsegment_alignment: .None,
+        bitstream_switching: .None,
+        start_with_sap: .None,
+        subsegment_starts_with_sap: .None,
+        profiles: .None,
+        base_urls: [],
+        content_protection: [],
+        roles: [],
+        accessibilities: [],
+        audio_channel_configuration: [],
+        essential_properties: [],
+        supplemental_properties: [],
+        segment_base: .None,
+        segment_list: .None,
+        segment_template: .None,
+        representations: [],
+    }
+}
+
+priv fn is_audio_codec_bytes(c: [u8]) -> bool {
+    bytes_starts_with(c, "mp4a")
+        || bytes_starts_with(c, "aac")
+        || bytes_starts_with(c, "vorbis")
+        || bytes_starts_with(c, "opus")
+        || bytes_starts_with(c, "flac")
+        || bytes_starts_with(c, "mp3")
+        || bytes_starts_with(c, "ec-3")
+        || bytes_starts_with(c, "ac-3")
+        || bytes_starts_with(c, "ac-4")
+        || bytes_starts_with(c, "dtsc")
+        || bytes_starts_with(c, "mha1")
+}
+
+priv fn is_subtitle_codec_bytes(c: [u8]) -> bool {
+    bytes_eq(c, "wvtt")
+        || bytes_eq(c, "c608")
+        || bytes_eq(c, "stpp")
+        || bytes_eq(c, "tx3g")
+        || bytes_starts_with(c, "stpp.")
+}
+
+priv fn is_subtitle_mime_bytes(mt: [u8]) -> bool {
+    bytes_eq(mt, "text/vtt")
+        || bytes_eq(mt, "application/ttml+xml")
+        || bytes_eq(mt, "application/x-sami")
+}
+
+/// True if `a` represents an audio `AdaptationSet` (matching `dash-mpd-core::is_audio_adaptation`).
+pub fn AdaptationSet.is_audio(a: AdaptationSet) -> bool {
+    if a.codecs is .Some(c) {
+        if is_audio_codec_bytes(c) {
+            return true
+        }
+    }
+    if a.content_type is .Some(ct) {
+        if bytes_eq(ct, "audio") {
+            return true
+        }
+    }
+    if a.mime_type is .Some(mt) {
+        if bytes_starts_with(mt, "audio/") {
+            return true
+        }
+    }
+    let i: u64 = 0u64
+    while i < a.representations.len() {
+        let r: Representation = a.representations[i]
+        if r.content_type is .Some(ct) {
+            if bytes_eq(ct, "audio") {
+                return true
+            }
+        }
+        if r.mime_type is .Some(mt) {
+            if bytes_starts_with(mt, "audio/") {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// True if `a` represents a video `AdaptationSet` (matching `dash-mpd-core::is_video_adaptation`).
+pub fn AdaptationSet.is_video(a: AdaptationSet) -> bool {
+    if a.is_audio() {
+        return false
+    }
+    if a.content_type is .Some(ct) {
+        if bytes_eq(ct, "video") {
+            return true
+        }
+    }
+    if a.mime_type is .Some(mt) {
+        if bytes_starts_with(mt, "video/") {
+            return true
+        }
+    }
+    let i: u64 = 0u64
+    while i < a.representations.len() {
+        let r: Representation = a.representations[i]
+        if r.content_type is .Some(ct) {
+            if bytes_eq(ct, "video") {
+                return true
+            }
+        }
+        if r.codecs is .Some(c) {
+            if is_subtitle_codec_bytes(c) {
+                return false
+            }
+        }
+        if r.mime_type is .Some(mt) {
+            if bytes_starts_with(mt, "video/") {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// True if `a` represents a subtitle/caption `AdaptationSet`.
+pub fn AdaptationSet.is_subtitle(a: AdaptationSet) -> bool {
+    if a.mime_type is .Some(mt) {
+        if is_subtitle_mime_bytes(mt) {
+            return true
+        }
+    }
+    if a.content_type is .Some(ct) {
+        if bytes_eq(ct, "text") {
+            return true
+        }
+    }
+    if a.codecs is .Some(c) {
+        if is_subtitle_codec_bytes(c) {
+            return true
+        }
+    }
+    let ri: u64 = 0u64
+    while ri < a.roles.len() {
+        if a.roles[ri].value is .Some(v) {
+            if bytes_eq(v, "subtitle") || bytes_eq(v, "caption") {
+                return true
+            }
+        }
+        ri += 1u64
+    }
+    let i: u64 = 0u64
+    while i < a.representations.len() {
+        let r: Representation = a.representations[i]
+        if r.mime_type is .Some(mt) {
+            if is_subtitle_mime_bytes(mt) {
+                return true
+            }
+        }
+        if r.codecs is .Some(c) {
+            if is_subtitle_codec_bytes(c) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn subtitle_format_from_mime(mt: [u8]) -> Option<SubtitleFormat> {
+    if bytes_eq(mt, "text/vtt") {
+        .Some(.Vtt)
+    } else if bytes_eq(mt, "application/ttml+xml") {
+        .Some(.Ttml)
+    } else if bytes_eq(mt, "application/x-sami") {
+        .Some(.Sami)
+    } else {
+        .None
+    }
+}
+
+priv fn subtitle_format_from_codec(c: [u8]) -> Option<SubtitleFormat> {
+    if bytes_eq(c, "wvtt") {
+        .Some(.Wvtt)
+    } else if bytes_eq(c, "c608") {
+        .Some(.Eia608)
+    } else if bytes_eq(c, "tx3g") {
+        .Some(.Ttxt)
+    } else if bytes_eq(c, "stpp") || bytes_starts_with(c, "stpp.") {
+        .Some(.Stpp)
+    } else {
+        .None
+    }
+}
+
+/// Determine the `SubtitleFormat` of an `AdaptationSet`.
+pub fn AdaptationSet.subtitle_format(a: AdaptationSet) -> SubtitleFormat {
+    if a.mime_type is .Some(mt) {
+        if subtitle_format_from_mime(mt) is .Some(sf) {
+            return sf
+        }
+    }
+    if a.codecs is .Some(c) {
+        if subtitle_format_from_codec(c) is .Some(sf) {
+            return sf
+        }
+    }
+    let i: u64 = 0u64
+    while i < a.representations.len() {
+        let r: Representation = a.representations[i]
+        if r.mime_type is .Some(mt) {
+            if subtitle_format_from_mime(mt) is .Some(sf) {
+                return sf
+            }
+        }
+        if r.codecs is .Some(c) {
+            if subtitle_format_from_codec(c) is .Some(sf) {
+                return sf
+            }
+        }
+        i += 1u64
+    }
+    .Unknown
+}
+
+/// `<Period>` — temporal chapter or ad-insertion segment of an MPD presentation.
+@derive(Eq, Show)
+pub struct Period {
+    pub id: Option<str>
+    pub start: Option<IsoDuration>
+    pub duration: Option<IsoDuration>
+    pub bitstream_switching: Option<bool>
+    pub base_urls: Vec<BaseUrl>
+    pub segment_base: Option<SegmentBase>
+    pub segment_list: Option<SegmentList>
+    pub segment_template: Option<SegmentTemplate>
+    pub content_protection: Vec<ContentProtection>
+    pub adaptation_sets: Vec<AdaptationSet>
+    pub event_streams: Vec<EventStream>
+}
+
+/// Construct an empty `Period`.
+pub fn Period.new() -> Period {
+    Period {
+        id: .None,
+        start: .None,
+        duration: .None,
+        bitstream_switching: .None,
+        base_urls: [],
+        segment_base: .None,
+        segment_list: .None,
+        segment_template: .None,
+        content_protection: [],
+        adaptation_sets: [],
+        event_streams: [],
+    }
+}
+
+/// Root `<MPD>` Media Presentation Description (ISO/IEC 23009-1).
+@derive(Eq, Show)
+pub struct Mpd {
+    pub xmlns: Option<str>
+    pub id: Option<str>
+    pub mpd_type: Option<MpdType>
+    pub profiles: Option<str>
+    pub media_presentation_duration: Option<IsoDuration>
+    pub min_buffer_time: Option<IsoDuration>
+    pub minimum_update_period: Option<IsoDuration>
+    pub availability_start_time: Option<IsoDateTime>
+    pub availability_end_time: Option<IsoDateTime>
+    pub publish_time: Option<IsoDateTime>
+    pub time_shift_buffer_depth: Option<IsoDuration>
+    pub suggested_presentation_delay: Option<IsoDuration>
+    pub max_segment_duration: Option<IsoDuration>
+    pub max_subsegment_duration: Option<IsoDuration>
+    pub base_urls: Vec<BaseUrl>
+    pub locations: Vec<str>
+    pub program_information: Vec<ProgramInformation>
+    pub periods: Vec<Period>
+    pub utc_timing: Vec<Descriptor>
+    pub content_protection: Vec<ContentProtection>
+}
+
+/// Construct an empty `Mpd` with default MPEG-DASH namespace.
+pub fn Mpd.new() -> Mpd {
+    Mpd {
+        xmlns: .Some(MPD_XMLNS),
+        id: .None,
+        mpd_type: .None,
+        profiles: .None,
+        media_presentation_duration: .None,
+        min_buffer_time: .None,
+        minimum_update_period: .None,
+        availability_start_time: .None,
+        availability_end_time: .None,
+        publish_time: .None,
+        time_shift_buffer_depth: .None,
+        suggested_presentation_delay: .None,
+        max_segment_duration: .None,
+        max_subsegment_duration: .None,
+        base_urls: [],
+        locations: [],
+        program_information: [],
+        periods: [],
+        utc_timing: [],
+        content_protection: [],
+    }
+}
+
+/// Zero-allocation summary structure populated by `scan_mpd_summary`.
+@derive(Copy, Eq, Show)
+pub struct MpdSummary {
+    pub mpd_type: Option<MpdType>
+    pub media_presentation_duration: Option<IsoDuration>
+    pub min_buffer_time: Option<IsoDuration>
+    pub minimum_update_period: Option<IsoDuration>
+    pub time_shift_buffer_depth: Option<IsoDuration>
+    pub suggested_presentation_delay: Option<IsoDuration>
+    pub max_segment_duration: Option<IsoDuration>
+    pub availability_start_time: Option<IsoDateTime>
+    pub availability_end_time: Option<IsoDateTime>
+    pub publish_time: Option<IsoDateTime>
+    pub period_count: u64
+    pub adaptation_set_count: u64
+    pub representation_count: u64
+    pub video_adaptation_count: u64
+    pub audio_adaptation_count: u64
+    pub subtitle_adaptation_count: u64
+    pub content_protection_count: u64
+    pub segment_template_count: u64
+    pub segment_timeline_entry_count: u64
+    pub segment_timeline_total_segments: u64
+    pub segment_base_count: u64
+    pub segment_list_count: u64
+    pub segment_url_count: u64
+    pub event_stream_count: u64
+    pub event_count: u64
+    pub base_url_count: u64
+    pub utc_timing_count: u64
+    pub min_bandwidth: u64
+    pub max_bandwidth: u64
+    pub max_width: u64
+    pub max_height: u64
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation ISO/IEC 23009-1 §5.3.9.4.4 Segment URL Template Expander
+// ---------------------------------------------------------------------------
+
+/// Append slice `src` into `out[pos..]`, failing with `OutputBufferTooSmall` if full.
+@inline
+priv fn write_slice_into(src: [u8], mut out: [u8], pos: u64) -> u64 fails { DashMpdError } {
+    let slen: u64 = src.len()
+    let cap: u64 = out.len()
+    if slen > cap || pos > cap - slen {
+        fail .OutputBufferTooSmall { needed: pos + slen, available: cap }
+    }
+    let i: u64 = 0u64
+    while i < slen {
+        out[pos + i] = src[i]
+        i += 1u64
+    }
+    pos + slen
+}
+
+/// Format an unsigned `u64` integer according to ISO/IEC 23009-1 printf format tag
+/// (`%0Nd`, `%Nd`, `%0Nu`, `%0Nx`, `%0NX`) directly into `out[pos..]` with 0 allocations.
+priv fn write_formatted_u64_into(
+    val: u64,
+    base: u64,
+    upper_hex: bool,
+    pad_byte: u8,
+    min_width: u64,
+    mut out: [u8],
+    pos: u64,
+) -> u64 fails { DashMpdError } {
+    let digits: [u8; 20] = [48u8; 20]
+    let len: u64 = 0u64
+    let cur: u64 = val
+    if cur == 0u64 {
+        len = 1u64
+    } else {
+        while cur > 0u64 {
+            let rem: u64 = cur % base
+            let ch: u8 = if rem < 10u64 {
+                (48u64 + rem).to_u8()
+            } else if upper_hex {
+                (55u64 + rem).to_u8()
+            } else {
+                (87u64 + rem).to_u8()
+            }
+            digits[len] = ch
+            cur = cur / base
+            len += 1u64
+        }
+    }
+
+    let pad: u64 = if min_width > len { min_width - len } else { 0u64 }
+    let total: u64 = pad + len
+    let cap: u64 = out.len()
+    if total > cap || pos > cap - total {
+        fail .OutputBufferTooSmall { needed: pos + total, available: cap }
+    }
+
+    let p: u64 = pos
+    let pi: u64 = 0u64
+    while pi < pad {
+        out[p] = pad_byte
+        p += 1u64
+        pi += 1u64
+    }
+    let di: u64 = len
+    while di > 0u64 {
+        di -= 1u64
+        out[p] = digits[di]
+        p += 1u64
+    }
+    p
+}
+
+/// Zero-allocation ISO/IEC 23009-1 §5.3.9.4.4 segment URL template expander.
+///
+/// Expands:
+/// - `$$` -> literal `$`
+/// - `$RepresentationID$` -> `rep_id` (no printf format tag allowed per spec)
+/// - `$Number$`, `$Number%0Nd$`, `$Number%Nd$`, `$Number%0Nu$`, `$Number%0Nx$`, `$Number%0NX$`
+/// - `$Time$`, `$Time%0Nd$`, `$Time%Nd$`, `$Time%0Nu$`, `$Time%0Nx$`, `$Time%0NX$`
+/// - `$Bandwidth$`, `$Bandwidth%0Nd$`, `$Bandwidth%Nd$`, `$Bandwidth%0Nu$`, `$Bandwidth%0Nx$`, `$Bandwidth%0NX$`
+/// - `$SubNumber$`, `$SubNumber%0Nd$`
+///
+/// Writes directly into caller-provided `out` slice and returns the number of bytes written,
+/// performing **0 heap allocations** (proven by `@budget(max_heap_allocs: 0)`).
+pub fn expand_segment_template_into(
+    template: [u8],
+    rep_id: [u8],
+    number: u64,
+    time: u64,
+    bandwidth: u64,
+    sub_number: u64,
+    mut out: [u8],
+) -> u64 fails { DashMpdError } {
+    let tlen: u64 = template.len()
+    let cap: u64 = out.len()
+    let p: u64 = 0u64
+    let wp: u64 = 0u64
+
+    while p < tlen {
+        let dollar: u64 = std.bytes.find_byte(template, p, tlen, 36u8)
+        if dollar > p {
+            wp = write_slice_into(template[p..dollar], mut out, wp)?
+        }
+        if dollar >= tlen {
+            break
+        }
+        let next: u64 = dollar + 1u64
+        if next >= tlen {
+            fail .InvalidTemplate { at: dollar }
+        }
+        if template[next] == 36u8 {
+            // Escaped `$$` -> literal `$`
+            if wp >= cap {
+                fail .OutputBufferTooSmall { needed: wp + 1u64, available: cap }
+            }
+            out[wp] = 36u8
+            wp += 1u64
+            p = next + 1u64
+            continue
+        }
+
+        // Find closing `$`
+        let close: u64 = std.bytes.find_byte(template, next, tlen, 36u8)
+        if close >= tlen {
+            fail .InvalidTemplate { at: dollar }
+        }
+
+        // Split identifier and optional `%format` tag inside `template[next..close]`
+        let pct: u64 = std.bytes.find_byte(template, next, close, 37u8)
+        let id_end: u64 = if pct < close { pct } else { close }
+        let id_slice: [u8] = template[next..id_end]
+
+        if bytes_eq(id_slice, "RepresentationID") {
+            if pct < close {
+                // ISO/IEC 23009-1: FormatTag shall not be present for $RepresentationID$
+                fail .InvalidTemplate { at: pct }
+            }
+            wp = write_slice_into(rep_id, mut out, wp)?
+            p = close + 1u64
+            continue
+        }
+
+        // Identify numeric template variable
+        let val: u64 = if bytes_eq(id_slice, "Number") {
+            number
+        } else if bytes_eq(id_slice, "Time") {
+            time
+        } else if bytes_eq(id_slice, "Bandwidth") {
+            bandwidth
+        } else if bytes_eq(id_slice, "SubNumber") {
+            sub_number
+        } else {
+            fail .InvalidTemplate { at: dollar }
+        }
+
+        // Parse optional printf format tag `%[0][width][d|u|x|X]`
+        let base: u64 = 10u64
+        let upper_hex: bool = false
+        let pad_byte: u8 = 48u8
+        let min_width: u64 = 1u64
+
+        if pct < close {
+            let fp: u64 = pct + 1u64
+            if fp >= close {
+                fail .InvalidTemplate { at: pct }
+            }
+            let conv: u8 = template[close - 1u64]
+            if conv == 100u8 || conv == 117u8 {
+                // 'd' or 'u'
+                base = 10u64
+            } else if conv == 120u8 {
+                // 'x'
+                base = 16u64
+                upper_hex = false
+            } else if conv == 88u8 {
+                // 'X'
+                base = 16u64
+                upper_hex = true
+            } else {
+                fail .InvalidTemplate { at: close - 1u64 }
+            }
+
+            let wend: u64 = close - 1u64
+            if fp < wend {
+                if template[fp] == 48u8 {
+                    pad_byte = 48u8
+                    fp += 1u64
+                } else {
+                    pad_byte = 32u8
+                }
+                let w: u64 = 0u64
+                let saw_digit: bool = false
+                while fp < wend {
+                    let b: u8 = template[fp]
+                    if b < 48u8 || b > 57u8 {
+                        fail .InvalidTemplate { at: fp }
+                    }
+                    saw_digit = true
+                    w = w * 10u64 + (b - 48u8).to_u64()
+                    if w > 64u64 {
+                        fail .InvalidTemplate { at: fp }
+                    }
+                    fp += 1u64
+                }
+                if saw_digit && w > 0u64 {
+                    min_width = w
+                }
+            }
+        }
+
+        wp = write_formatted_u64_into(val, base, upper_hex, pad_byte, min_width, mut out, wp)?
+        p = close + 1u64
+    }
+
+    wp
+}
+
+/// Convenience allocating wrapper over `expand_segment_template_into` returning an owned `str`.
+pub fn expand_segment_template(
+    template: str,
+    rep_id: str,
+    number: u64,
+    time: u64,
+    bandwidth: u64,
+) -> str fails { DashMpdError } {
+    let tb: [u8] = template
+    let rb: [u8] = rep_id
+    let cap: u64 = tb.len() + rb.len() * 4u64 + 128u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+    let i: u64 = 0u64
+    while i < cap {
+        buf.push(0u8)
+        i += 1u64
+    }
+    let written: u64 = expand_segment_template_into(
+        tb, rb, number, time, bandwidth, 0u64, mut buf,
+    )?
+    try {
+        std.bytes.to_str(buf.view_of()[0u64..written])?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+}

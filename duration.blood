@@ -1,0 +1,686 @@
+/// Zero-allocation ISO-8601 `xs:duration` (`IsoDuration`) and `xs:dateTime` (`IsoDateTime`)
+/// parsers, exact nanosecond/millisecond arithmetic, UTC Unix timestamp conversion, and
+/// canonical formatters conforming to ISO/IEC 23009-1 and XML Schema Part 2.
+namespace dash_mpd
+
+/// Exact non-negative duration parsed from XML Schema `xs:duration` (ISO-8601 `PnYnMnDTnHnMnS`).
+///
+/// Matches `std::time::Duration` / `dash-mpd-core` semantics: fractional seconds are truncated
+/// to nanosecond precision (`0..=999_999_999`), weeks are `7` days, months are approximated as
+/// `30` days, and years as `365` days.
+@derive(Copy, Eq, Show)
+pub struct IsoDuration {
+    /// Whole seconds component.
+    pub secs: u64
+    /// Sub-second nanosecond component (`0..=999_999_999`).
+    pub nanos: u32
+}
+
+/// Construct a zero duration (`PT0S`).
+@inline(always)
+pub fn IsoDuration.zero() -> IsoDuration {
+    IsoDuration { secs: 0u64, nanos: 0u32 }
+}
+
+/// Construct an `IsoDuration` from whole seconds.
+@inline(always)
+pub fn IsoDuration.from_secs(secs: u64) -> IsoDuration {
+    IsoDuration { secs, nanos: 0u32 }
+}
+
+/// Construct an `IsoDuration` from total milliseconds.
+@inline(always)
+pub fn IsoDuration.from_millis(ms: u64) -> IsoDuration {
+    let secs: u64 = ms / 1_000u64
+    let rem: u64 = ms % 1_000u64
+    IsoDuration { secs, nanos: (rem * 1_000_000u64).to_u32() }
+}
+
+/// Construct an `IsoDuration` normalizing `nanos >= 1_000_000_000` into `secs`.
+pub fn IsoDuration.new(secs: u64, nanos: u32) -> IsoDuration fails { DashMpdError } {
+    let extra_s: u64 = (nanos / 1_000_000_000u32).to_u64()
+    let rem_n: u32 = nanos % 1_000_000_000u32
+    let total_s: u64 = checked_add_u64(secs, extra_s)?
+    IsoDuration { secs: total_s, nanos: rem_n }
+}
+
+/// Total duration in milliseconds (overflow-checked).
+pub fn IsoDuration.total_millis(d: IsoDuration) -> u64 fails { DashMpdError } {
+    let s_ms: u64 = checked_mul_u64(d.secs, 1_000u64)?
+    checked_add_u64(s_ms, (d.nanos / 1_000_000u32).to_u64())?
+}
+
+/// Total duration in nanoseconds as `u64` (overflow-checked; exact up to ~584 years).
+pub fn IsoDuration.total_nanos(d: IsoDuration) -> u64 fails { DashMpdError } {
+    let s_ns: u64 = checked_mul_u64(d.secs, 1_000_000_000u64)?
+    checked_add_u64(s_ns, d.nanos.to_u64())?
+}
+
+/// Total duration in floating-point seconds (`f64`).
+@inline(always)
+pub fn IsoDuration.as_secs_f64(d: IsoDuration) -> f64 {
+    d.secs.to_f64() + (d.nanos.to_f64() / 1_000_000_000.0)
+}
+
+/// Parse an unsigned integer component starting at `pos` inside `src[0..end]`.
+/// Returns `(value, next_pos)` or fails with `InvalidDuration` / `IntegerOverflow`.
+@inline
+priv fn parse_dur_uint(src: [u8], pos: u64, end: u64, base_at: u64) -> (u64, u64) fails { DashMpdError } {
+    if pos >= end || src[pos] < 48u8 || src[pos] > 57u8 {
+        fail .InvalidDuration { at: base_at + pos }
+    }
+    let acc: u64 = 0u64
+    let p: u64 = pos
+    while p < end {
+        let b: u8 = src[p]
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > 1_844_674_407_370_955_161u64
+            || (acc == 1_844_674_407_370_955_161u64 && d > 5u64)
+        {
+            fail .IntegerOverflow
+        }
+        acc = acc * 10u64 + d
+        p += 1u64
+    }
+    (acc, p)
+}
+
+/// Zero-allocation ISO-8601 / XML Schema `xs:duration` parser (`PT1H23M45.5S`, `P1DT2H`, etc.).
+///
+/// Accepts optional leading `+`, date components (`Y`, `M`, `W`, `D`), and time designator `T`
+/// followed by (`H`, `M`, `S` with optional `.` or `,` fractional seconds truncated to 9 digits).
+/// Rejects empty strings, bare `P`/`PT`, negative durations (`-PT...`), out-of-order designators,
+/// fractional non-second fields, and trailing garbage.
+pub fn parse_iso8601_duration(input: [u8]) -> IsoDuration fails { DashMpdError } {
+    parse_iso8601_duration_at(input, 0u64)?
+}
+
+/// Internal offset-aware zero-allocation ISO-8601 duration parser.
+pub fn parse_iso8601_duration_at(input: [u8], base_at: u64) -> IsoDuration fails { DashMpdError } {
+    let n: u64 = input.len()
+    let s: u64 = 0u64
+    let e: u64 = n
+    while s < e && (input[s] == 32u8 || input[s] == 9u8 || input[s] == 10u8 || input[s] == 13u8) {
+        s += 1u64
+    }
+    while e > s && (input[e - 1u64] == 32u8 || input[e - 1u64] == 9u8 || input[e - 1u64] == 10u8 || input[e - 1u64] == 13u8) {
+        e -= 1u64
+    }
+    if s >= e {
+        fail .InvalidDuration { at: base_at }
+    }
+
+    let p: u64 = s
+    if input[p] == 45u8 {
+        // Negative duration `-P...` cannot be represented in non-negative IsoDuration.
+        fail .InvalidDuration { at: base_at + p }
+    }
+    if input[p] == 43u8 {
+        p += 1u64
+    }
+    if p >= e || input[p] != 80u8 {
+        // Must begin with 'P'
+        fail .InvalidDuration { at: base_at + p }
+    }
+    p += 1u64
+    if p >= e {
+        // Bare "P"
+        fail .InvalidDuration { at: base_at + p }
+    }
+
+    let total_secs: u64 = 0u64
+    let nanos: u32 = 0u32
+    let in_time: bool = false
+    let any_field: bool = false
+    let any_time_field: bool = false
+    // Track monotonic component order:
+    // Date stage: 0=start, 1=Y, 2=M, 3=W, 4=D
+    // Time stage: 5=H, 6=M, 7=S
+    let stage: u8 = 0u8
+
+    while p < e {
+        if input[p] == 84u8 {
+            // 'T' time separator
+            if in_time {
+                fail .InvalidDuration { at: base_at + p }
+            }
+            in_time = true
+            stage = 4u8
+            p += 1u64
+            if p >= e {
+                // Bare "PT" or trailing "T" with no time fields
+                fail .InvalidDuration { at: base_at + p }
+            }
+            continue
+        }
+
+        let (val, after_num) = parse_dur_uint(input, p, e, base_at)?
+        p = after_num
+        if p >= e {
+            fail .InvalidDuration { at: base_at + p }
+        }
+
+        // Optional fractional seconds (only valid on 'S' in time part)
+        let has_frac: bool = false
+        let parsed_nanos: u32 = 0u32
+        if input[p] == 46u8 || input[p] == 44u8 {
+            if !in_time {
+                fail .InvalidDuration { at: base_at + p }
+            }
+            has_frac = true
+            p += 1u64
+            let fstart: u64 = p
+            let mul: u32 = 100_000_000u32
+            let digits: u64 = 0u64
+            while p < e && input[p] >= 48u8 && input[p] <= 57u8 {
+                if digits < 9u64 {
+                    parsed_nanos += (input[p] - 48u8).to_u32() * mul
+                    mul = mul / 10u32
+                }
+                digits += 1u64
+                p += 1u64
+            }
+            if p == fstart || p >= e {
+                fail .InvalidDuration { at: base_at + fstart }
+            }
+        }
+
+        let desig: u8 = input[p]
+        p += 1u64
+
+        if !in_time {
+            if desig == 89u8 && stage < 1u8 {
+                // 'Y' -> 365 days
+                stage = 1u8
+                let add: u64 = checked_mul_u64(val, 31_536_000u64)?
+                total_secs = checked_add_u64(total_secs, add)?
+            } else if desig == 77u8 && stage < 2u8 {
+                // 'M' -> 30 days
+                stage = 2u8
+                let add: u64 = checked_mul_u64(val, 2_592_000u64)?
+                total_secs = checked_add_u64(total_secs, add)?
+            } else if desig == 87u8 && stage < 3u8 {
+                // 'W' -> 7 days
+                stage = 3u8
+                let add: u64 = checked_mul_u64(val, 604_800u64)?
+                total_secs = checked_add_u64(total_secs, add)?
+            } else if desig == 68u8 && stage < 4u8 {
+                // 'D' -> 1 day
+                stage = 4u8
+                let add: u64 = checked_mul_u64(val, 86_400u64)?
+                total_secs = checked_add_u64(total_secs, add)?
+            } else {
+                fail .InvalidDuration { at: base_at + p - 1u64 }
+            }
+            any_field = true
+        } else {
+            if desig == 72u8 && stage < 5u8 && !has_frac {
+                // 'H' -> 3600s
+                stage = 5u8
+                let add: u64 = checked_mul_u64(val, 3_600u64)?
+                total_secs = checked_add_u64(total_secs, add)?
+            } else if desig == 77u8 && stage < 6u8 && !has_frac {
+                // 'M' -> 60s
+                stage = 6u8
+                let add: u64 = checked_mul_u64(val, 60u64)?
+                total_secs = checked_add_u64(total_secs, add)?
+            } else if desig == 83u8 && stage < 7u8 {
+                // 'S' -> 1s + fractional nanos
+                stage = 7u8
+                total_secs = checked_add_u64(total_secs, val)?
+                nanos = parsed_nanos
+            } else {
+                fail .InvalidDuration { at: base_at + p - 1u64 }
+            }
+            any_field = true
+            any_time_field = true
+        }
+    }
+
+    if !any_field || (in_time && !any_time_field) {
+        fail .InvalidDuration { at: base_at }
+    }
+    IsoDuration { secs: total_secs, nanos }
+}
+
+/// Append unsigned decimal `u64` into `out`.
+pub fn push_u64_dec(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let tmp: [u8; 20] = [0u8; 20]
+    let cur: u64 = v
+    let len: u64 = 0u64
+    while cur > 0u64 {
+        tmp[len] = (48u64 + (cur % 10u64)).to_u8()
+        cur = cur / 10u64
+        len += 1u64
+    }
+    let i: u64 = len
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(tmp[i])
+    }
+}
+
+/// Append signed decimal `i64` into `out`.
+pub fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(45u8)
+        if v == -9_223_372_036_854_775_808i64 {
+            out.push_str("9223372036854775808")
+            return
+        }
+        push_u64_dec(mut out, (-v).to_u64())
+    } else {
+        push_u64_dec(mut out, v.to_u64())
+    }
+}
+
+/// Append a zero-padded `u64` of exact minimum width `width` (`1..=20`) into `out`.
+priv fn push_u64_padded(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let tmp: [u8; 20] = [48u8; 20]
+    let cur: u64 = v
+    let len: u64 = 0u64
+    if cur == 0u64 {
+        len = 1u64
+    } else {
+        while cur > 0u64 {
+            tmp[len] = (48u64 + (cur % 10u64)).to_u8()
+            cur = cur / 10u64
+            len += 1u64
+        }
+    }
+    let pad: u64 = if width > len { width - len } else { 0u64 }
+    let pi: u64 = 0u64
+    while pi < pad {
+        out.push_byte(48u8)
+        pi += 1u64
+    }
+    let i: u64 = len
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(tmp[i])
+    }
+}
+
+/// Append canonical ISO-8601 `xs:duration` representation of `d` into `out`.
+///
+/// Format matches `dash-mpd-core`: e.g. `PT0S`, `PT1.5S`, `PT4H`, `PT1H23M45.5S`,
+/// omitting trailing fractional zeros.
+pub fn push_iso8601_duration(mut out: std.bytes.Bytes, d: IsoDuration) {
+    out.push_str("PT")
+    let hours: u64 = d.secs / 3_600u64
+    let mins: u64 = (d.secs % 3_600u64) / 60u64
+    let secs: u64 = d.secs % 60u64
+
+    if hours > 0u64 && mins == 0u64 && secs == 0u64 && d.nanos == 0u32 {
+        push_u64_dec(mut out, hours)
+        out.push_byte(72u8)
+        return
+    }
+    if hours > 0u64 && secs == 0u64 && d.nanos == 0u32 {
+        push_u64_dec(mut out, hours)
+        out.push_byte(72u8)
+        push_u64_dec(mut out, mins)
+        out.push_byte(77u8)
+        return
+    }
+    if hours == 0u64 && mins > 0u64 && secs == 0u64 && d.nanos == 0u32 {
+        push_u64_dec(mut out, mins)
+        out.push_byte(77u8)
+        return
+    }
+    if hours > 0u64 {
+        push_u64_dec(mut out, hours)
+        out.push_byte(72u8)
+        push_u64_dec(mut out, mins)
+        out.push_byte(77u8)
+    } else if mins > 0u64 {
+        push_u64_dec(mut out, mins)
+        out.push_byte(77u8)
+    }
+    push_u64_dec(mut out, secs)
+    if d.nanos > 0u32 {
+        out.push_byte(46u8)
+        // Format 9 digits and strip trailing '0's
+        let fbuf: [u8; 9] = [48u8; 9]
+        let cur: u32 = d.nanos
+        let idx: u64 = 9u64
+        while idx > 0u64 {
+            idx -= 1u64
+            fbuf[idx] = (48u32 + (cur % 10u32)).to_u8()
+            cur = cur / 10u32
+        }
+        let end: u64 = 9u64
+        while end > 0u64 && fbuf[end - 1u64] == 48u8 {
+            end -= 1u64
+        }
+        let fi: u64 = 0u64
+        while fi < end {
+            out.push_byte(fbuf[fi])
+            fi += 1u64
+        }
+    }
+    out.push_byte(83u8)
+}
+
+/// Format an `IsoDuration` into a canonical `xs:duration` string (e.g. `"PT1H23M45.5S"`).
+pub fn format_iso8601_duration(d: IsoDuration) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    push_iso8601_duration(mut out, d)
+    out.into_str() catch {
+        std.Malformed { .. } => "PT0S",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ISO-8601 / XML Schema xs:dateTime (`IsoDateTime`)
+// ---------------------------------------------------------------------------
+
+/// Calendar date-time parsed from ISO-8601 / XML Schema `xs:dateTime`
+/// (`YYYY-MM-DDTHH:MM:SS[.frac][Z|±HH:MM]`).
+@derive(Copy, Eq, Show)
+pub struct IsoDateTime {
+    /// Proleptic Gregorian year (`0..=9999`).
+    pub year: i32
+    /// Month (`1..=12`).
+    pub month: u8
+    /// Day of month (`1..=31`, validated against calendar month and leap year).
+    pub day: u8
+    /// Hour (`0..=23`).
+    pub hour: u8
+    /// Minute (`0..=59`).
+    pub minute: u8
+    /// Second (`0..=59`).
+    pub second: u8
+    /// Fractional nanoseconds (`0..=999_999_999`).
+    pub nanos: u32
+    /// Timezone offset east of UTC in seconds (`-86340..=86340`, `0` for `Z` or omitted TZ).
+    pub offset_seconds: i32
+}
+
+/// True if Gregorian `year` is a leap year.
+@inline(always)
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4i32 == 0i32 && year % 100i32 != 0i32) || (year % 400i32 == 0i32)
+}
+
+/// Number of days in `month` (`1..=12`) of Gregorian `year`.
+@inline(always)
+pub fn days_in_month(year: i32, month: u8) -> u8 {
+    if month == 2u8 {
+        if is_leap_year(year) { 29u8 } else { 28u8 }
+    } else if month == 4u8 || month == 6u8 || month == 9u8 || month == 11u8 {
+        30u8
+    } else if month >= 1u8 && month <= 12u8 {
+        31u8
+    } else {
+        0u8
+    }
+}
+
+/// Days since Unix epoch `1970-01-01` using Howard Hinnant's civil-to-days algorithm.
+priv fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y0: i64 = year.to_i64() - (if month <= 2u8 { 1i64 } else { 0i64 })
+    let era: i64 = if y0 >= 0i64 { y0 / 400i64 } else { (y0 - 399i64) / 400i64 }
+    let yoe: i64 = y0 - era * 400i64
+    let m: i64 = month.to_i64()
+    let d: i64 = day.to_i64()
+    let mp: i64 = m + (if m > 2i64 { -3i64 } else { 9i64 })
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+/// Convert `dt` to exact UTC Unix timestamp in whole seconds.
+pub fn IsoDateTime.to_unix_seconds(dt: IsoDateTime) -> i64 {
+    let days: i64 = days_from_civil(dt.year, dt.month, dt.day)
+    let local_secs: i64 = days * 86_400i64
+        + dt.hour.to_i64() * 3_600i64
+        + dt.minute.to_i64() * 60i64
+        + dt.second.to_i64()
+    local_secs - dt.offset_seconds.to_i64()
+}
+
+/// Convert `dt` to exact UTC Unix timestamp in milliseconds (truncating sub-ms nanos).
+pub fn IsoDateTime.to_unix_millis(dt: IsoDateTime) -> i64 {
+    dt.to_unix_seconds() * 1_000i64 + (dt.nanos / 1_000_000u32).to_i64()
+}
+
+/// Parse exactly 2 ASCII digits at `pos`.
+@inline
+priv fn parse_2_digits(src: [u8], pos: u64, base_at: u64) -> u8 fails { DashMpdError } {
+    if pos + 2u64 > src.len() {
+        fail .InvalidDateTime { at: base_at + pos }
+    }
+    let a: u8 = src[pos]
+    let b: u8 = src[pos + 1u64]
+    if a < 48u8 || a > 57u8 || b < 48u8 || b > 57u8 {
+        fail .InvalidDateTime { at: base_at + pos }
+    }
+    (a - 48u8) * 10u8 + (b - 48u8)
+}
+
+/// Parse exactly 4 ASCII digits at `pos`.
+@inline
+priv fn parse_4_digits(src: [u8], pos: u64, base_at: u64) -> i32 fails { DashMpdError } {
+    if pos + 4u64 > src.len() {
+        fail .InvalidDateTime { at: base_at + pos }
+    }
+    let acc: i32 = 0i32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let c: u8 = src[pos + i]
+        if c < 48u8 || c > 57u8 {
+            fail .InvalidDateTime { at: base_at + pos + i }
+        }
+        acc = acc * 10i32 + (c - 48u8).to_i32()
+        i += 1u64
+    }
+    acc
+}
+
+/// Zero-allocation ISO-8601 / XML Schema `xs:dateTime` parser.
+///
+/// Accepts `YYYY-MM-DDTHH:MM:SS` (with `T` or `t` or space separator), optional fractional
+/// seconds `.nnn...` (truncated to nanosecond precision), and optional timezone (`Z`/`z`,
+/// `±HH:MM`, `±HHMM`, or `±HH`; omitted timezone defaults to UTC `0` per `dash-mpd-core`).
+pub fn parse_iso8601_datetime(input: [u8]) -> IsoDateTime fails { DashMpdError } {
+    parse_iso8601_datetime_at(input, 0u64)?
+}
+
+/// Internal offset-aware zero-allocation ISO-8601 datetime parser.
+pub fn parse_iso8601_datetime_at(input: [u8], base_at: u64) -> IsoDateTime fails { DashMpdError } {
+    let n: u64 = input.len()
+    let s: u64 = 0u64
+    let e: u64 = n
+    while s < e && (input[s] == 32u8 || input[s] == 9u8 || input[s] == 10u8 || input[s] == 13u8) {
+        s += 1u64
+    }
+    while e > s && (input[e - 1u64] == 32u8 || input[e - 1u64] == 9u8 || input[e - 1u64] == 10u8 || input[e - 1u64] == 13u8) {
+        e -= 1u64
+    }
+    // Minimum length: `YYYY-MM-DDTHH:MM:SS` = 19 bytes
+    if e - s < 19u64 {
+        fail .InvalidDateTime { at: base_at + s }
+    }
+    let slice: [u8] = input[s..e]
+    let slen: u64 = slice.len()
+
+    let year: i32 = parse_4_digits(slice, 0u64, base_at + s)?
+    if slice[4u64] != 45u8 {
+        fail .InvalidDateTime { at: base_at + s + 4u64 }
+    }
+    let month: u8 = parse_2_digits(slice, 5u64, base_at + s)?
+    if slice[7u64] != 45u8 {
+        fail .InvalidDateTime { at: base_at + s + 7u64 }
+    }
+    let day: u8 = parse_2_digits(slice, 8u64, base_at + s)?
+
+    if month < 1u8 || month > 12u8 {
+        fail .InvalidDateTime { at: base_at + s + 5u64 }
+    }
+    let dim: u8 = days_in_month(year, month)
+    if day < 1u8 || day > dim {
+        fail .InvalidDateTime { at: base_at + s + 8u64 }
+    }
+
+    let sep: u8 = slice[10u64]
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 {
+        fail .InvalidDateTime { at: base_at + s + 10u64 }
+    }
+
+    let hour: u8 = parse_2_digits(slice, 11u64, base_at + s)?
+    if slice[13u64] != 58u8 {
+        fail .InvalidDateTime { at: base_at + s + 13u64 }
+    }
+    let minute: u8 = parse_2_digits(slice, 14u64, base_at + s)?
+    if slice[16u64] != 58u8 {
+        fail .InvalidDateTime { at: base_at + s + 16u64 }
+    }
+    let second: u8 = parse_2_digits(slice, 17u64, base_at + s)?
+
+    if hour > 23u8 || minute > 59u8 || second > 59u8 {
+        fail .InvalidDateTime { at: base_at + s + 11u64 }
+    }
+
+    let p: u64 = 19u64
+    let nanos: u32 = 0u32
+    if p < slen && (slice[p] == 46u8 || slice[p] == 44u8) {
+        p += 1u64
+        let fstart: u64 = p
+        let mul: u32 = 100_000_000u32
+        let digits: u64 = 0u64
+        while p < slen && slice[p] >= 48u8 && slice[p] <= 57u8 {
+            if digits < 9u64 {
+                nanos += (slice[p] - 48u8).to_u32() * mul
+                mul = mul / 10u32
+            }
+            digits += 1u64
+            p += 1u64
+        }
+        if p == fstart {
+            fail .InvalidDateTime { at: base_at + s + fstart }
+        }
+    }
+
+    let offset_seconds: i32 = 0i32
+    if p < slen {
+        let tz: u8 = slice[p]
+        if tz == 90u8 || tz == 122u8 {
+            // 'Z' or 'z'
+            p += 1u64
+            if p != slen {
+                fail .InvalidDateTime { at: base_at + s + p }
+            }
+        } else if tz == 43u8 || tz == 45u8 {
+            let sign: i32 = if tz == 45u8 { -1i32 } else { 1i32 }
+            p += 1u64
+            let rem: u64 = slen - p
+            if rem == 5u64 && slice[p + 2u64] == 58u8 {
+                let oh: u8 = parse_2_digits(slice, p, base_at + s)?
+                let om: u8 = parse_2_digits(slice, p + 3u64, base_at + s)?
+                if oh > 23u8 || om > 59u8 {
+                    fail .InvalidDateTime { at: base_at + s + p }
+                }
+                offset_seconds = sign * (oh.to_i32() * 3_600i32 + om.to_i32() * 60i32)
+            } else if rem == 4u64 {
+                let oh: u8 = parse_2_digits(slice, p, base_at + s)?
+                let om: u8 = parse_2_digits(slice, p + 2u64, base_at + s)?
+                if oh > 23u8 || om > 59u8 {
+                    fail .InvalidDateTime { at: base_at + s + p }
+                }
+                offset_seconds = sign * (oh.to_i32() * 3_600i32 + om.to_i32() * 60i32)
+            } else if rem == 2u64 {
+                let oh: u8 = parse_2_digits(slice, p, base_at + s)?
+                if oh > 23u8 {
+                    fail .InvalidDateTime { at: base_at + s + p }
+                }
+                offset_seconds = sign * (oh.to_i32() * 3_600i32)
+            } else {
+                fail .InvalidDateTime { at: base_at + s + p }
+            }
+        } else {
+            fail .InvalidDateTime { at: base_at + s + p }
+        }
+    }
+
+    IsoDateTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        nanos,
+        offset_seconds,
+    }
+}
+
+/// Append RFC 3339 / XML Schema `xs:dateTime` representation of `dt` into `out`.
+pub fn push_iso8601_datetime(mut out: std.bytes.Bytes, dt: IsoDateTime) {
+    let y: u64 = if dt.year >= 0i32 { dt.year.to_u64() } else { 0u64 }
+    push_u64_padded(mut out, y, 4u64)
+    out.push_byte(45u8)
+    push_u64_padded(mut out, dt.month.to_u64(), 2u64)
+    out.push_byte(45u8)
+    push_u64_padded(mut out, dt.day.to_u64(), 2u64)
+    out.push_byte(84u8)
+    push_u64_padded(mut out, dt.hour.to_u64(), 2u64)
+    out.push_byte(58u8)
+    push_u64_padded(mut out, dt.minute.to_u64(), 2u64)
+    out.push_byte(58u8)
+    push_u64_padded(mut out, dt.second.to_u64(), 2u64)
+
+    if dt.nanos > 0u32 {
+        out.push_byte(46u8)
+        let fbuf: [u8; 9] = [48u8; 9]
+        let cur: u32 = dt.nanos
+        let idx: u64 = 9u64
+        while idx > 0u64 {
+            idx -= 1u64
+            fbuf[idx] = (48u32 + (cur % 10u32)).to_u8()
+            cur = cur / 10u32
+        }
+        let end: u64 = 9u64
+        while end > 0u64 && fbuf[end - 1u64] == 48u8 {
+            end -= 1u64
+        }
+        let fi: u64 = 0u64
+        while fi < end {
+            out.push_byte(fbuf[fi])
+            fi += 1u64
+        }
+    }
+
+    if dt.offset_seconds == 0i32 {
+        out.push_byte(90u8)
+    } else {
+        let abs_s: i32 = if dt.offset_seconds < 0i32 {
+            out.push_byte(45u8)
+            -dt.offset_seconds
+        } else {
+            out.push_byte(43u8)
+            dt.offset_seconds
+        }
+        let oh: u64 = (abs_s / 3_600i32).to_u64()
+        let om: u64 = ((abs_s % 3_600i32) / 60i32).to_u64()
+        push_u64_padded(mut out, oh, 2u64)
+        out.push_byte(58u8)
+        push_u64_padded(mut out, om, 2u64)
+    }
+}
+
+/// Format an `IsoDateTime` as an ISO-8601 / RFC 3339 string.
+pub fn format_iso8601_datetime(dt: IsoDateTime) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    push_iso8601_datetime(mut out, dt)
+    out.into_str() catch {
+        std.Malformed { .. } => "1970-01-01T00:00:00Z",
+    }
+}

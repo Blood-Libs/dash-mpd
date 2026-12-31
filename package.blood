@@ -1,0 +1,16 @@
+/// Pure Blood ISO/IEC 23009-1 MPEG-DASH (`.mpd`) Adaptive Video Streaming Manifest
+/// codec over raw UTF-8 `[u8]` byte slices: purpose-built SIMD streaming XML scanner,
+/// zero-allocation ISO-8601 `xs:duration` & `xs:dateTime` parsers, complete ISO/IEC
+/// 23009-1 MPD data model (`MPD`, `Period`, `AdaptationSet`, `Representation`,
+/// `SegmentTemplate`, `SegmentTimeline` with positive/`-1` repeat resolution, URL
+/// template expander `$RepresentationID$`/`$Number%0Nd$`/`$Time$`/`$Bandwidth$`,
+/// `SegmentBase`, `SegmentList`, DRM `ContentProtection` Widevine/PlayReady/ClearKey,
+/// `EventStream`, `UTCTiming`), zero-alloc `scan_mpd_summary`, and canonical `MpdWriter`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with Native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "dash_mpd"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

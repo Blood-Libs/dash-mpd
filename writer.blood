@@ -1,0 +1,805 @@
+/// Canonical ISO/IEC 23009-1 MPEG-DASH `.mpd` XML writer (`MpdWriter`, `write_mpd`,
+/// `write_mpd_string`).
+///
+/// Generates well-formed UTF-8 XML 1.0 manifests (VOD & Live, multi-period,
+/// `SegmentTemplate` + `SegmentTimeline`, `SegmentBase`, `SegmentList`, DRM
+/// `ContentProtection` Widevine/PlayReady/ClearKey, `EventStream`, `UTCTiming`)
+/// that are 100% readable by both `dash_mpd.parse_mpd` and Rust `dash-mpd-core 0.1.1`
+/// / `dash-mpd 0.21.0`.
+namespace dash_mpd
+
+/// Stateful MPEG-DASH `.mpd` XML writer backed by `std.bytes.Bytes`.
+pub struct MpdWriter {
+    pub buf: std.bytes.Bytes
+}
+
+/// Create a new empty `MpdWriter`.
+pub fn MpdWriter.new() -> MpdWriter {
+    MpdWriter { buf: std.bytes.Bytes.with_capacity(2048u64) }
+}
+
+/// Create a new `MpdWriter` with an initial byte capacity hint.
+pub fn MpdWriter.with_capacity(cap: u64) -> MpdWriter {
+    MpdWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Consume `w` and return the serialized UTF-8 XML bytes.
+pub fn MpdWriter.finish(move w: MpdWriter) -> Vec<u8> {
+    w.buf.into_vec()
+}
+
+/// Consume `w` and return the serialized UTF-8 XML string.
+pub fn MpdWriter.finish_str(move w: MpdWriter) -> str fails { DashMpdError } {
+    try {
+        w.buf.into_str()?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formatting Helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_indent(mut out: std.bytes.Bytes, level: u64) {
+    let i: u64 = 0u64
+    while i < level {
+        out.push_str("  ")
+        i += 1u64
+    }
+}
+
+priv fn push_attr_str(mut out: std.bytes.Bytes, name: str, val: str) {
+    out.push_byte(32u8)
+    out.push_str(name)
+    out.push_str("=\"")
+    push_xml_escaped(mut out, val)
+    out.push_byte(34u8)
+}
+
+priv fn push_attr_opt_str(mut out: std.bytes.Bytes, name: str, opt: Option<str>) {
+    if opt is .Some(v) {
+        push_attr_str(mut out, name, v)
+    }
+}
+
+priv fn push_attr_u64(mut out: std.bytes.Bytes, name: str, val: u64) {
+    out.push_byte(32u8)
+    out.push_str(name)
+    out.push_str("=\"")
+    push_u64_dec(mut out, val)
+    out.push_byte(34u8)
+}
+
+priv fn push_attr_opt_u64(mut out: std.bytes.Bytes, name: str, opt: Option<u64>) {
+    if opt is .Some(v) {
+        push_attr_u64(mut out, name, v)
+    }
+}
+
+priv fn push_attr_opt_i64(mut out: std.bytes.Bytes, name: str, opt: Option<i64>) {
+    if opt is .Some(v) {
+        out.push_byte(32u8)
+        out.push_str(name)
+        out.push_str("=\"")
+        push_i64_dec(mut out, v)
+        out.push_byte(34u8)
+    }
+}
+
+priv fn push_attr_opt_bool(mut out: std.bytes.Bytes, name: str, opt: Option<bool>) {
+    if opt is .Some(v) {
+        out.push_byte(32u8)
+        out.push_str(name)
+        if v {
+            out.push_str("=\"true\"")
+        } else {
+            out.push_str("=\"false\"")
+        }
+    }
+}
+
+priv fn push_attr_opt_f64(mut out: std.bytes.Bytes, name: str, opt: Option<f64>) {
+    if opt is .Some(v) {
+        out.push_byte(32u8)
+        out.push_str(name)
+        out.push_str("=\"")
+        push_xsd_double(mut out, v)
+        out.push_byte(34u8)
+    }
+}
+
+priv fn push_attr_opt_dur(mut out: std.bytes.Bytes, name: str, opt: Option<IsoDuration>) {
+    if opt is .Some(d) {
+        out.push_byte(32u8)
+        out.push_str(name)
+        out.push_str("=\"")
+        push_iso8601_duration(mut out, d)
+        out.push_byte(34u8)
+    }
+}
+
+priv fn push_attr_opt_dt(mut out: std.bytes.Bytes, name: str, opt: Option<IsoDateTime>) {
+    if opt is .Some(dt) {
+        out.push_byte(32u8)
+        out.push_str(name)
+        out.push_str("=\"")
+        push_iso8601_datetime(mut out, dt)
+        out.push_byte(34u8)
+    }
+}
+
+priv fn write_descriptor(mut out: std.bytes.Bytes, tag: str, d: Descriptor, indent: u64) {
+    push_indent(mut out, indent)
+    out.push_byte(60u8)
+    out.push_str(tag)
+    push_attr_opt_str(mut out, "id", d.id)
+    push_attr_str(mut out, "schemeIdUri", d.scheme_id_uri)
+    push_attr_opt_str(mut out, "value", d.value)
+    out.push_str("/>\n")
+}
+
+priv fn write_base_url(mut out: std.bytes.Bytes, bu: BaseUrl, indent: u64) {
+    push_indent(mut out, indent)
+    out.push_str("<BaseURL")
+    push_attr_opt_str(mut out, "serviceLocation", bu.service_location)
+    push_attr_opt_str(mut out, "byteRange", bu.byte_range)
+    push_attr_opt_f64(mut out, "availabilityTimeOffset", bu.availability_time_offset)
+    push_attr_opt_bool(mut out, "availabilityTimeComplete", bu.availability_time_complete)
+    push_attr_opt_dur(mut out, "timeShiftBufferDepth", bu.time_shift_buffer_depth)
+    push_attr_opt_u64(mut out, "dvb:priority", bu.priority)
+    push_attr_opt_i64(mut out, "dvb:weight", bu.weight)
+    out.push_byte(62u8)
+    push_xml_escaped(mut out, bu.url)
+    out.push_str("</BaseURL>\n")
+}
+
+priv fn write_program_info(mut out: std.bytes.Bytes, pi: ProgramInformation, indent: u64) {
+    push_indent(mut out, indent)
+    out.push_str("<ProgramInformation")
+    push_attr_opt_str(mut out, "lang", pi.lang)
+    push_attr_opt_str(mut out, "moreInformationURL", pi.more_information_url)
+    let has_child: bool = (pi.title is .Some(_)) || (pi.source is .Some(_)) || (pi.copyright is .Some(_))
+    if !has_child {
+        out.push_str("/>\n")
+        return
+    }
+    out.push_str(">\n")
+    if pi.title is .Some(t) {
+        push_indent(mut out, indent + 1u64)
+        out.push_str("<Title>")
+        push_xml_escaped(mut out, t)
+        out.push_str("</Title>\n")
+    }
+    if pi.source is .Some(s) {
+        push_indent(mut out, indent + 1u64)
+        out.push_str("<Source>")
+        push_xml_escaped(mut out, s)
+        out.push_str("</Source>\n")
+    }
+    if pi.copyright is .Some(c) {
+        push_indent(mut out, indent + 1u64)
+        out.push_str("<Copyright>")
+        push_xml_escaped(mut out, c)
+        out.push_str("</Copyright>\n")
+    }
+    push_indent(mut out, indent)
+    out.push_str("</ProgramInformation>\n")
+}
+
+priv fn write_content_protection(mut out: std.bytes.Bytes, cp: ContentProtection, indent: u64) {
+    push_indent(mut out, indent)
+    out.push_str("<ContentProtection")
+    push_attr_opt_str(mut out, "id", cp.id)
+    push_attr_str(mut out, "schemeIdUri", cp.scheme_id_uri)
+    push_attr_opt_str(mut out, "value", cp.value)
+    push_attr_opt_str(mut out, "robustness", cp.robustness)
+    push_attr_opt_str(mut out, "refId", cp.ref_id)
+    push_attr_opt_str(mut out, "ref", cp.ref_attr)
+    push_attr_opt_str(mut out, "cenc:default_KID", cp.default_kid)
+
+    let has_child: bool = cp.pssh.len() > 0u64
+        || (cp.mspr_pro is .Some(_))
+        || (cp.laurl is .Some(_))
+        || (cp.clearkey_laurl is .Some(_))
+    if !has_child {
+        out.push_str("/>\n")
+        return
+    }
+    out.push_str(">\n")
+    let i: u64 = 0u64
+    while i < cp.pssh.len() {
+        push_indent(mut out, indent + 1u64)
+        out.push_str("<cenc:pssh>")
+        push_xml_escaped(mut out, cp.pssh[i])
+        out.push_str("</cenc:pssh>\n")
+        i += 1u64
+    }
+    if cp.mspr_pro is .Some(pro) {
+        push_indent(mut out, indent + 1u64)
+        out.push_str("<mspr:pro>")
+        push_xml_escaped(mut out, pro)
+        out.push_str("</mspr:pro>\n")
+    }
+    if cp.laurl is .Some(u) {
+        push_indent(mut out, indent + 1u64)
+        out.push_str("<dashif:laurl>")
+        push_xml_escaped(mut out, u)
+        out.push_str("</dashif:laurl>\n")
+    }
+    if cp.clearkey_laurl is .Some(u) {
+        push_indent(mut out, indent + 1u64)
+        out.push_str("<clearkey:Laurl>")
+        push_xml_escaped(mut out, u)
+        out.push_str("</clearkey:Laurl>\n")
+    }
+    push_indent(mut out, indent)
+    out.push_str("</ContentProtection>\n")
+}
+
+priv fn write_initialization(mut out: std.bytes.Bytes, init: Initialization, indent: u64) {
+    push_indent(mut out, indent)
+    out.push_str("<Initialization")
+    push_attr_opt_str(mut out, "sourceURL", init.source_url)
+    push_attr_opt_str(mut out, "range", init.range)
+    out.push_str("/>\n")
+}
+
+priv fn write_rep_index(mut out: std.bytes.Bytes, ri: RepresentationIndex, indent: u64) {
+    push_indent(mut out, indent)
+    out.push_str("<RepresentationIndex")
+    push_attr_opt_str(mut out, "sourceURL", ri.source_url)
+    push_attr_opt_str(mut out, "range", ri.range)
+    out.push_str("/>\n")
+}
+
+priv fn write_segment_timeline(mut out: std.bytes.Bytes, tl: SegmentTimeline, indent: u64) {
+    push_indent(mut out, indent)
+    if tl.entries.len() == 0u64 {
+        out.push_str("<SegmentTimeline/>\n")
+        return
+    }
+    out.push_str("<SegmentTimeline>\n")
+    let i: u64 = 0u64
+    while i < tl.entries.len() {
+        let e: TimelineEntry = tl.entries[i]
+        push_indent(mut out, indent + 1u64)
+        out.push_str("<S")
+        push_attr_opt_u64(mut out, "t", e.t)
+        push_attr_u64(mut out, "d", e.d)
+        push_attr_opt_i64(mut out, "r", e.r)
+        push_attr_opt_u64(mut out, "n", e.n)
+        push_attr_opt_u64(mut out, "k", e.k)
+        out.push_str("/>\n")
+        i += 1u64
+    }
+    push_indent(mut out, indent)
+    out.push_str("</SegmentTimeline>\n")
+}
+
+priv fn write_segment_base(mut out: std.bytes.Bytes, sb: SegmentBase, indent: u64) {
+    push_indent(mut out, indent)
+    out.push_str("<SegmentBase")
+    push_attr_opt_u64(mut out, "timescale", sb.timescale)
+    push_attr_opt_u64(mut out, "presentationTimeOffset", sb.presentation_time_offset)
+    push_attr_opt_str(mut out, "indexRange", sb.index_range)
+    push_attr_opt_bool(mut out, "indexRangeExact", sb.index_range_exact)
+    push_attr_opt_f64(mut out, "availabilityTimeOffset", sb.availability_time_offset)
+    push_attr_opt_bool(mut out, "availabilityTimeComplete", sb.availability_time_complete)
+    let has_child: bool = (sb.initialization is .Some(_)) || (sb.representation_index is .Some(_))
+    if !has_child {
+        out.push_str("/>\n")
+        return
+    }
+    out.push_str(">\n")
+    if sb.initialization is .Some(init) {
+        write_initialization(mut out, init, indent + 1u64)
+    }
+    if sb.representation_index is .Some(ri) {
+        write_rep_index(mut out, ri, indent + 1u64)
+    }
+    push_indent(mut out, indent)
+    out.push_str("</SegmentBase>\n")
+}
+
+priv fn write_segment_list(mut out: std.bytes.Bytes, sl: SegmentList, indent: u64) {
+    push_indent(mut out, indent)
+    out.push_str("<SegmentList")
+    push_attr_opt_u64(mut out, "timescale", sl.timescale)
+    push_attr_opt_u64(mut out, "duration", sl.duration)
+    push_attr_opt_u64(mut out, "startNumber", sl.start_number)
+    push_attr_opt_u64(mut out, "presentationTimeOffset", sl.presentation_time_offset)
+    push_attr_opt_str(mut out, "indexRange", sl.index_range)
+    push_attr_opt_bool(mut out, "indexRangeExact", sl.index_range_exact)
+    let has_child: bool = (sl.initialization is .Some(_))
+        || (sl.segment_timeline is .Some(_))
+        || sl.segment_urls.len() > 0u64
+    if !has_child {
+        out.push_str("/>\n")
+        return
+    }
+    out.push_str(">\n")
+    if sl.initialization is .Some(init) {
+        write_initialization(mut out, init, indent + 1u64)
+    }
+    if sl.segment_timeline is .Some(tl) {
+        write_segment_timeline(mut out, tl, indent + 1u64)
+    }
+    let i: u64 = 0u64
+    while i < sl.segment_urls.len() {
+        let su: SegmentUrl = sl.segment_urls[i]
+        push_indent(mut out, indent + 1u64)
+        out.push_str("<SegmentURL")
+        push_attr_opt_str(mut out, "media", su.media)
+        push_attr_opt_str(mut out, "mediaRange", su.media_range)
+        push_attr_opt_str(mut out, "index", su.index)
+        push_attr_opt_str(mut out, "indexRange", su.index_range)
+        out.push_str("/>\n")
+        i += 1u64
+    }
+    push_indent(mut out, indent)
+    out.push_str("</SegmentList>\n")
+}
+
+priv fn write_segment_template(mut out: std.bytes.Bytes, st: SegmentTemplate, indent: u64) {
+    push_indent(mut out, indent)
+    out.push_str("<SegmentTemplate")
+    push_attr_opt_u64(mut out, "timescale", st.timescale)
+    push_attr_opt_f64(mut out, "duration", st.duration)
+    push_attr_opt_u64(mut out, "startNumber", st.start_number)
+    push_attr_opt_u64(mut out, "endNumber", st.end_number)
+    push_attr_opt_u64(mut out, "presentationTimeOffset", st.presentation_time_offset)
+    push_attr_opt_f64(mut out, "availabilityTimeOffset", st.availability_time_offset)
+    push_attr_opt_bool(mut out, "availabilityTimeComplete", st.availability_time_complete)
+    push_attr_opt_str(mut out, "initialization", st.initialization)
+    push_attr_opt_str(mut out, "media", st.media)
+    push_attr_opt_str(mut out, "index", st.index)
+    push_attr_opt_str(mut out, "bitstreamSwitching", st.bitstream_switching)
+    push_attr_opt_str(mut out, "indexRange", st.index_range)
+    push_attr_opt_bool(mut out, "indexRangeExact", st.index_range_exact)
+    let has_child: bool = (st.initialization_elem is .Some(_)) || (st.segment_timeline is .Some(_))
+    if !has_child {
+        out.push_str("/>\n")
+        return
+    }
+    out.push_str(">\n")
+    if st.initialization_elem is .Some(init) {
+        write_initialization(mut out, init, indent + 1u64)
+    }
+    if st.segment_timeline is .Some(tl) {
+        write_segment_timeline(mut out, tl, indent + 1u64)
+    }
+    push_indent(mut out, indent)
+    out.push_str("</SegmentTemplate>\n")
+}
+
+priv fn write_event_stream(mut out: std.bytes.Bytes, es: EventStream, indent: u64) {
+    push_indent(mut out, indent)
+    out.push_str("<EventStream")
+    push_attr_str(mut out, "schemeIdUri", es.scheme_id_uri)
+    push_attr_opt_str(mut out, "value", es.value)
+    push_attr_opt_u64(mut out, "timescale", es.timescale)
+    push_attr_opt_u64(mut out, "presentationTimeOffset", es.presentation_time_offset)
+    if es.events.len() == 0u64 {
+        out.push_str("/>\n")
+        return
+    }
+    out.push_str(">\n")
+    let i: u64 = 0u64
+    while i < es.events.len() {
+        let ev: Event = es.events[i]
+        push_indent(mut out, indent + 1u64)
+        out.push_str("<Event")
+        push_attr_opt_str(mut out, "id", ev.id)
+        push_attr_opt_u64(mut out, "presentationTime", ev.presentation_time)
+        push_attr_opt_u64(mut out, "duration", ev.duration)
+        push_attr_opt_str(mut out, "messageData", ev.message_data)
+        push_attr_opt_str(mut out, "contentEncoding", ev.content_encoding)
+        push_attr_opt_str(mut out, "value", ev.value)
+        if ev.content is .Some(txt) {
+            out.push_byte(62u8)
+            push_xml_escaped(mut out, txt)
+            out.push_str("</Event>\n")
+        } else {
+            out.push_str("/>\n")
+        }
+        i += 1u64
+    }
+    push_indent(mut out, indent)
+    out.push_str("</EventStream>\n")
+}
+
+priv fn write_representation(mut out: std.bytes.Bytes, r: Representation, indent: u64) {
+    push_indent(mut out, indent)
+    out.push_str("<Representation")
+    push_attr_opt_str(mut out, "id", r.id)
+    push_attr_opt_u64(mut out, "bandwidth", r.bandwidth)
+    push_attr_opt_u64(mut out, "width", r.width)
+    push_attr_opt_u64(mut out, "height", r.height)
+    push_attr_opt_str(mut out, "frameRate", r.frame_rate)
+    push_attr_opt_str(mut out, "sar", r.sar)
+    push_attr_opt_str(mut out, "codecs", r.codecs)
+    push_attr_opt_str(mut out, "mimeType", r.mime_type)
+    push_attr_opt_str(mut out, "contentType", r.content_type)
+    push_attr_opt_str(mut out, "audioSamplingRate", r.audio_sampling_rate)
+    push_attr_opt_str(mut out, "scanType", r.scan_type)
+    push_attr_opt_u64(mut out, "startWithSAP", r.start_with_sap)
+    if r.quality_ranking is .Some(qr) {
+        push_attr_u64(mut out, "qualityRanking", qr.to_u64())
+    }
+    push_attr_opt_str(mut out, "profiles", r.profiles)
+    push_attr_opt_str(mut out, "lang", r.lang)
+
+    let has_child: bool = r.base_urls.len() > 0u64
+        || r.content_protection.len() > 0u64
+        || r.audio_channel_configuration.len() > 0u64
+        || r.essential_properties.len() > 0u64
+        || r.supplemental_properties.len() > 0u64
+        || (r.segment_base is .Some(_))
+        || (r.segment_list is .Some(_))
+        || (r.segment_template is .Some(_))
+    if !has_child {
+        out.push_str("/>\n")
+        return
+    }
+    out.push_str(">\n")
+    let i: u64 = 0u64
+    while i < r.content_protection.len() {
+        write_content_protection(mut out, r.content_protection[i], indent + 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < r.audio_channel_configuration.len() {
+        write_descriptor(mut out, "AudioChannelConfiguration", r.audio_channel_configuration[i], indent + 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < r.essential_properties.len() {
+        write_descriptor(mut out, "EssentialProperty", r.essential_properties[i], indent + 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < r.supplemental_properties.len() {
+        write_descriptor(mut out, "SupplementalProperty", r.supplemental_properties[i], indent + 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < r.base_urls.len() {
+        write_base_url(mut out, r.base_urls[i], indent + 1u64)
+        i += 1u64
+    }
+    if r.segment_base is .Some(sb) {
+        write_segment_base(mut out, sb, indent + 1u64)
+    }
+    if r.segment_list is .Some(sl) {
+        write_segment_list(mut out, sl, indent + 1u64)
+    }
+    if r.segment_template is .Some(st) {
+        write_segment_template(mut out, st, indent + 1u64)
+    }
+    push_indent(mut out, indent)
+    out.push_str("</Representation>\n")
+}
+
+priv fn write_adaptation_set(mut out: std.bytes.Bytes, a: AdaptationSet, indent: u64) {
+    push_indent(mut out, indent)
+    out.push_str("<AdaptationSet")
+    push_attr_opt_str(mut out, "id", a.id)
+    push_attr_opt_i64(mut out, "group", a.group)
+    push_attr_opt_str(mut out, "mimeType", a.mime_type)
+    push_attr_opt_str(mut out, "contentType", a.content_type)
+    push_attr_opt_str(mut out, "lang", a.lang)
+    push_attr_opt_str(mut out, "codecs", a.codecs)
+    push_attr_opt_str(mut out, "par", a.par)
+    push_attr_opt_str(mut out, "sar", a.sar)
+    push_attr_opt_str(mut out, "frameRate", a.frame_rate)
+    push_attr_opt_str(mut out, "minFrameRate", a.min_frame_rate)
+    push_attr_opt_str(mut out, "maxFrameRate", a.max_frame_rate)
+    push_attr_opt_u64(mut out, "minBandwidth", a.min_bandwidth)
+    push_attr_opt_u64(mut out, "maxBandwidth", a.max_bandwidth)
+    push_attr_opt_u64(mut out, "width", a.width)
+    push_attr_opt_u64(mut out, "height", a.height)
+    push_attr_opt_u64(mut out, "minWidth", a.min_width)
+    push_attr_opt_u64(mut out, "maxWidth", a.max_width)
+    push_attr_opt_u64(mut out, "minHeight", a.min_height)
+    push_attr_opt_u64(mut out, "maxHeight", a.max_height)
+    push_attr_opt_str(mut out, "audioSamplingRate", a.audio_sampling_rate)
+    push_attr_opt_str(mut out, "scanType", a.scan_type)
+    push_attr_opt_bool(mut out, "segmentAlignment", a.segment_alignment)
+    push_attr_opt_bool(mut out, "subsegmentAlignment", a.subsegment_alignment)
+    push_attr_opt_bool(mut out, "bitstreamSwitching", a.bitstream_switching)
+    push_attr_opt_u64(mut out, "startWithSAP", a.start_with_sap)
+    push_attr_opt_u64(mut out, "subsegmentStartsWithSAP", a.subsegment_starts_with_sap)
+    push_attr_opt_str(mut out, "profiles", a.profiles)
+
+    let has_child: bool = a.base_urls.len() > 0u64
+        || a.content_protection.len() > 0u64
+        || a.roles.len() > 0u64
+        || a.accessibilities.len() > 0u64
+        || a.audio_channel_configuration.len() > 0u64
+        || a.essential_properties.len() > 0u64
+        || a.supplemental_properties.len() > 0u64
+        || (a.segment_base is .Some(_))
+        || (a.segment_list is .Some(_))
+        || (a.segment_template is .Some(_))
+        || a.representations.len() > 0u64
+    if !has_child {
+        out.push_str("/>\n")
+        return
+    }
+    out.push_str(">\n")
+
+    let i: u64 = 0u64
+    while i < a.content_protection.len() {
+        write_content_protection(mut out, a.content_protection[i], indent + 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.roles.len() {
+        write_descriptor(mut out, "Role", a.roles[i], indent + 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.accessibilities.len() {
+        write_descriptor(mut out, "Accessibility", a.accessibilities[i], indent + 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.audio_channel_configuration.len() {
+        write_descriptor(mut out, "AudioChannelConfiguration", a.audio_channel_configuration[i], indent + 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.essential_properties.len() {
+        write_descriptor(mut out, "EssentialProperty", a.essential_properties[i], indent + 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.supplemental_properties.len() {
+        write_descriptor(mut out, "SupplementalProperty", a.supplemental_properties[i], indent + 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.base_urls.len() {
+        write_base_url(mut out, a.base_urls[i], indent + 1u64)
+        i += 1u64
+    }
+    if a.segment_base is .Some(sb) {
+        write_segment_base(mut out, sb, indent + 1u64)
+    }
+    if a.segment_list is .Some(sl) {
+        write_segment_list(mut out, sl, indent + 1u64)
+    }
+    if a.segment_template is .Some(st) {
+        write_segment_template(mut out, st, indent + 1u64)
+    }
+    i = 0u64
+    while i < a.representations.len() {
+        write_representation(mut out, a.representations[i], indent + 1u64)
+        i += 1u64
+    }
+
+    push_indent(mut out, indent)
+    out.push_str("</AdaptationSet>\n")
+}
+
+priv fn write_period(mut out: std.bytes.Bytes, p: Period, indent: u64) {
+    push_indent(mut out, indent)
+    out.push_str("<Period")
+    push_attr_opt_str(mut out, "id", p.id)
+    push_attr_opt_dur(mut out, "start", p.start)
+    push_attr_opt_dur(mut out, "duration", p.duration)
+    push_attr_opt_bool(mut out, "bitstreamSwitching", p.bitstream_switching)
+
+    let has_child: bool = p.base_urls.len() > 0u64
+        || (p.segment_base is .Some(_))
+        || (p.segment_list is .Some(_))
+        || (p.segment_template is .Some(_))
+        || p.content_protection.len() > 0u64
+        || p.event_streams.len() > 0u64
+        || p.adaptation_sets.len() > 0u64
+    if !has_child {
+        out.push_str("/>\n")
+        return
+    }
+    out.push_str(">\n")
+
+    let i: u64 = 0u64
+    while i < p.base_urls.len() {
+        write_base_url(mut out, p.base_urls[i], indent + 1u64)
+        i += 1u64
+    }
+    if p.segment_base is .Some(sb) {
+        write_segment_base(mut out, sb, indent + 1u64)
+    }
+    if p.segment_list is .Some(sl) {
+        write_segment_list(mut out, sl, indent + 1u64)
+    }
+    if p.segment_template is .Some(st) {
+        write_segment_template(mut out, st, indent + 1u64)
+    }
+    i = 0u64
+    while i < p.content_protection.len() {
+        write_content_protection(mut out, p.content_protection[i], indent + 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < p.event_streams.len() {
+        write_event_stream(mut out, p.event_streams[i], indent + 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < p.adaptation_sets.len() {
+        write_adaptation_set(mut out, p.adaptation_sets[i], indent + 1u64)
+        i += 1u64
+    }
+
+    push_indent(mut out, indent)
+    out.push_str("</Period>\n")
+}
+
+/// Detect whether any `ContentProtection` inside `mpd` uses `cenc:`, `mspr:`, or `dashif:` namespaces.
+priv fn mpd_has_drm(mpd: Mpd) -> bool {
+    if mpd.content_protection.len() > 0u64 {
+        return true
+    }
+    let pi: u64 = 0u64
+    while pi < mpd.periods.len() {
+        let p: Period = mpd.periods[pi]
+        if p.content_protection.len() > 0u64 {
+            return true
+        }
+        let ai: u64 = 0u64
+        while ai < p.adaptation_sets.len() {
+            let a: AdaptationSet = p.adaptation_sets[ai]
+            if a.content_protection.len() > 0u64 {
+                return true
+            }
+            let ri: u64 = 0u64
+            while ri < a.representations.len() {
+                if a.representations[ri].content_protection.len() > 0u64 {
+                    return true
+                }
+                ri += 1u64
+            }
+            ai += 1u64
+        }
+        pi += 1u64
+    }
+    false
+}
+
+priv fn validate_opt_dur(opt: Option<IsoDuration>) fails { DashMpdError } {
+    if opt is .Some(d) {
+        if d.nanos >= 1_000_000_000u32 {
+            fail .InvalidWriterInput
+        }
+    }
+}
+
+priv fn validate_opt_dt(opt: Option<IsoDateTime>) fails { DashMpdError } {
+    if opt is .Some(dt) {
+        if dt.year < 0i32 || dt.year > 9999i32 || dt.month < 1u8 || dt.month > 12u8 {
+            fail .InvalidWriterInput
+        }
+        let dim: u8 = days_in_month(dt.year, dt.month)
+        if dt.day < 1u8 || dt.day > dim || dt.hour > 23u8 || dt.minute > 59u8 || dt.second > 59u8 {
+            fail .InvalidWriterInput
+        }
+        if dt.nanos >= 1_000_000_000u32 {
+            fail .InvalidWriterInput
+        }
+        if dt.offset_seconds < -86_340i32 || dt.offset_seconds > 86_340i32 {
+            fail .InvalidWriterInput
+        }
+    }
+}
+
+/// Write a complete ISO/IEC 23009-1 MPEG-DASH `<MPD>` XML document into `w`.
+pub fn MpdWriter.write_mpd(mut w: MpdWriter, mpd: Mpd) fails { DashMpdError } {
+    validate_opt_dur(mpd.media_presentation_duration)?
+    validate_opt_dur(mpd.min_buffer_time)?
+    validate_opt_dur(mpd.minimum_update_period)?
+    validate_opt_dur(mpd.time_shift_buffer_depth)?
+    validate_opt_dur(mpd.suggested_presentation_delay)?
+    validate_opt_dur(mpd.max_segment_duration)?
+    validate_opt_dur(mpd.max_subsegment_duration)?
+    validate_opt_dt(mpd.availability_start_time)?
+    validate_opt_dt(mpd.availability_end_time)?
+    validate_opt_dt(mpd.publish_time)?
+    let pvi: u64 = 0u64
+    while pvi < mpd.periods.len() {
+        validate_opt_dur(mpd.periods[pvi].start)?
+        validate_opt_dur(mpd.periods[pvi].duration)?
+        pvi += 1u64
+    }
+
+    w.buf.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<MPD")
+    let xmlns: str = match mpd.xmlns {
+        .Some(ns) => ns,
+        .None => MPD_XMLNS,
+    }
+    push_attr_str(mut w.buf, "xmlns", xmlns)
+    if mpd_has_drm(mpd) {
+        push_attr_str(mut w.buf, "xmlns:cenc", CENC_XMLNS)
+        push_attr_str(mut w.buf, "xmlns:mspr", MSPR_XMLNS)
+        push_attr_str(mut w.buf, "xmlns:dashif", DASHIF_XMLNS)
+    }
+    push_attr_opt_str(mut w.buf, "id", mpd.id)
+    if mpd.mpd_type is .Some(mt) {
+        push_attr_str(mut w.buf, "type", mt.as_str())
+    }
+    push_attr_opt_str(mut w.buf, "profiles", mpd.profiles)
+    push_attr_opt_dur(mut w.buf, "mediaPresentationDuration", mpd.media_presentation_duration)
+    push_attr_opt_dur(mut w.buf, "minBufferTime", mpd.min_buffer_time)
+    push_attr_opt_dur(mut w.buf, "minimumUpdatePeriod", mpd.minimum_update_period)
+    push_attr_opt_dt(mut w.buf, "availabilityStartTime", mpd.availability_start_time)
+    push_attr_opt_dt(mut w.buf, "availabilityEndTime", mpd.availability_end_time)
+    push_attr_opt_dt(mut w.buf, "publishTime", mpd.publish_time)
+    push_attr_opt_dur(mut w.buf, "timeShiftBufferDepth", mpd.time_shift_buffer_depth)
+    push_attr_opt_dur(mut w.buf, "suggestedPresentationDelay", mpd.suggested_presentation_delay)
+    push_attr_opt_dur(mut w.buf, "maxSegmentDuration", mpd.max_segment_duration)
+    push_attr_opt_dur(mut w.buf, "maxSubsegmentDuration", mpd.max_subsegment_duration)
+
+    let has_child: bool = mpd.program_information.len() > 0u64
+        || mpd.base_urls.len() > 0u64
+        || mpd.locations.len() > 0u64
+        || mpd.content_protection.len() > 0u64
+        || mpd.periods.len() > 0u64
+        || mpd.utc_timing.len() > 0u64
+    if !has_child {
+        w.buf.push_str("/>\n")
+        return
+    }
+    w.buf.push_str(">\n")
+
+    let i: u64 = 0u64
+    while i < mpd.program_information.len() {
+        write_program_info(mut w.buf, mpd.program_information[i], 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < mpd.base_urls.len() {
+        write_base_url(mut w.buf, mpd.base_urls[i], 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < mpd.locations.len() {
+        push_indent(mut w.buf, 1u64)
+        w.buf.push_str("<Location>")
+        push_xml_escaped(mut w.buf, mpd.locations[i])
+        w.buf.push_str("</Location>\n")
+        i += 1u64
+    }
+    i = 0u64
+    while i < mpd.content_protection.len() {
+        write_content_protection(mut w.buf, mpd.content_protection[i], 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < mpd.periods.len() {
+        write_period(mut w.buf, mpd.periods[i], 1u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < mpd.utc_timing.len() {
+        write_descriptor(mut w.buf, "UTCTiming", mpd.utc_timing[i], 1u64)
+        i += 1u64
+    }
+
+    w.buf.push_str("</MPD>\n")
+}
+
+/// Serialize `mpd` to canonical ISO/IEC 23009-1 UTF-8 XML bytes.
+pub fn write_mpd(mpd: Mpd) -> Vec<u8> fails { DashMpdError } {
+    let w: MpdWriter = MpdWriter.new()
+    w.write_mpd(mpd)?
+    w.finish()
+}
+
+/// Serialize `mpd` to a canonical ISO/IEC 23009-1 UTF-8 XML `str`.
+pub fn write_mpd_string(mpd: Mpd) -> str fails { DashMpdError } {
+    let w: MpdWriter = MpdWriter.new()
+    w.write_mpd(mpd)?
+    w.finish_str()?
+}

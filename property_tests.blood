@@ -1,0 +1,286 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `parse_iso8601_duration`,
+/// `parse_iso8601_datetime`, `expand_segment_template_into`, and `scan_mpd_summary`,
+/// plus `std.Tape` round-trip property suites and zero-trap fuzz tests.
+namespace dash_mpd
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn budget_parse_durations() -> u64 fails { DashMpdError } {
+    let d1: IsoDuration = parse_iso8601_duration("PT1H23M45.5S")?
+    let d2: IsoDuration = parse_iso8601_duration("P1Y2M3DT4H5M6.789S")?
+    let d3: IsoDuration = parse_iso8601_duration("PT0.001S")?
+    let d4: IsoDuration = parse_iso8601_duration("P2W")?
+    let d5: IsoDuration = parse_iso8601_duration("PT0S")?
+    d1.total_millis()? + d2.secs + d3.nanos.to_u64() + d4.secs + d5.secs
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn budget_parse_datetimes() -> u64 fails { DashMpdError } {
+    let t1: IsoDateTime = parse_iso8601_datetime("2026-06-01T14:30:12.25Z")?
+    let t2: IsoDateTime = parse_iso8601_datetime("2024-02-29T23:59:59+02:30")?
+    let t3: IsoDateTime = parse_iso8601_datetime("2022-12-06T22:27:53")?
+    t1.to_unix_millis().cast_unsigned()
+        + t2.to_unix_seconds().cast_unsigned()
+        + t3.to_unix_seconds().cast_unsigned()
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn budget_expand_templates(template: [u8], rep_id: [u8]) -> u64 fails { DashMpdError } {
+    let out: [u8; 256] = [0u8; 256]
+    let n1: u64 = expand_segment_template_into(
+        template, rep_id, 42u64, 90_000u64, 6_500_000u64, 3u64, mut out,
+    )?
+    let acc: u64 = n1
+    let i: u64 = 0u64
+    while i < n1 {
+        acc = acc * 31u64 + out[i].to_u64()
+        i += 1u64
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn budget_scan_mpd_summary(xml: [u8]) -> u64 fails { DashMpdError } {
+    let s: MpdSummary = scan_mpd_summary(xml)?
+    let acc: u64 = s.period_count * 1000u64
+        + s.adaptation_set_count * 100u64
+        + s.representation_count * 10u64
+        + s.content_protection_count
+        + s.segment_template_count
+        + s.segment_timeline_entry_count
+        + s.segment_timeline_total_segments
+        + s.segment_base_count
+        + s.segment_list_count
+        + s.segment_url_count
+        + s.event_stream_count
+        + s.event_count
+        + s.base_url_count
+        + s.utc_timing_count
+        + s.min_bandwidth
+        + s.max_bandwidth
+        + s.max_width
+        + s.max_height
+    if s.media_presentation_duration is .Some(d) {
+        acc = acc + d.secs + d.nanos.to_u64()
+    }
+    if s.availability_start_time is .Some(dt) {
+        acc = acc + dt.to_unix_seconds().cast_unsigned()
+    }
+    acc
+}
+
+test "budget_zero_alloc_duration_datetime_template_and_scan_summary" {
+    assert budget_parse_durations()? > 0u64
+    assert budget_parse_datetimes()? > 0u64
+
+    let tpl: [u8] = r"cdn/$RepresentationID$/seg_$Number%04d$_t$Time%08d$_bw$Bandwidth$_$$.m4s"
+    let rid: [u8] = "uhd_hevc_2160p"
+    assert budget_expand_templates(tpl, rid)? > 0u64
+
+    let sample_mpd: [u8] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" xmlns:cenc=\"urn:mpeg:cenc:2013\" type=\"dynamic\" mediaPresentationDuration=\"PT30M\" minBufferTime=\"PT2S\" minimumUpdatePeriod=\"PT4S\" availabilityStartTime=\"2026-06-01T12:00:00Z\" publishTime=\"2026-06-01T12:30:00Z\" timeShiftBufferDepth=\"PT5M\" maxSegmentDuration=\"PT4S\">\n  <BaseURL>https://cdn.example/live/</BaseURL>\n  <Period id=\"p0\" start=\"PT0S\" duration=\"PT30M\">\n    <EventStream schemeIdUri=\"urn:scte:scte35:2013:xml\" timescale=\"90000\">\n      <Event id=\"e1\" presentationTime=\"0\" duration=\"90000\"/>\n    </EventStream>\n    <AdaptationSet id=\"1\" contentType=\"video\" mimeType=\"video/mp4\" maxWidth=\"3840\" maxHeight=\"2160\" segmentAlignment=\"true\">\n      <ContentProtection schemeIdUri=\"urn:mpeg:dash:mp4protection:2011\" value=\"cenc\" cenc:default_KID=\"11111111-2222-3333-4444-555555555555\"/>\n      <ContentProtection schemeIdUri=\"urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\"><cenc:pssh>AAAA</cenc:pssh></ContentProtection>\n      <SegmentTemplate timescale=\"90000\" initialization=\"$$RepresentationID$$/i.mp4\" media=\"$$RepresentationID$$/$$Number%04d$$.m4s\" startNumber=\"1\">\n        <SegmentTimeline>\n          <S t=\"0\" d=\"360000\" r=\"29\"/>\n          <S d=\"180000\" r=\"1\"/>\n        </SegmentTimeline>\n      </SegmentTemplate>\n      <Representation id=\"v1\" bandwidth=\"4000000\" width=\"1920\" height=\"1080\" codecs=\"avc1.640028\"/>\n      <Representation id=\"v2\" bandwidth=\"14000000\" width=\"3840\" height=\"2160\" codecs=\"hvc1.2.4.L153.B0\"/>\n    </AdaptationSet>\n    <AdaptationSet id=\"2\" contentType=\"audio\" mimeType=\"audio/mp4\" lang=\"en\">\n      <Representation id=\"a1\" bandwidth=\"128000\" codecs=\"mp4a.40.2\">\n        <SegmentBase timescale=\"48000\" indexRange=\"700-1500\"><Initialization range=\"0-699\"/></SegmentBase>\n      </Representation>\n    </AdaptationSet>\n    <AdaptationSet id=\"3\" contentType=\"text\" mimeType=\"text/vtt\" lang=\"en\">\n      <Representation id=\"s1\" bandwidth=\"4096\">\n        <SegmentList timescale=\"1000\" duration=\"4000\"><SegmentURL media=\"s1.vtt\"/><SegmentURL media=\"s2.vtt\"/></SegmentList>\n      </Representation>\n    </AdaptationSet>\n  </Period>\n  <UTCTiming schemeIdUri=\"urn:mpeg:dash:utc:http-iso:2014\" value=\"https://time.example\"/>\n</MPD>"
+
+    assert budget_scan_mpd_summary(sample_mpd)? > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Round-Trip Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_ascii_token(mut t: std.Tape, max_extra: u64) -> str {
+    let n: u64 = 2u64 + t.pick(max_extra)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let p: u64 = t.pick(36u64)
+        let ch: u8 = if p < 26u64 { (97u64 + p).to_u8() } else { (48u64 + (p - 26u64)).to_u8() }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    b.into_str() catch {
+        std.Malformed { .. } => "tok",
+    }
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_mpd_writer_parser_and_summary_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let iter: u64 = 0u64
+    while iter < 15u64 {
+        let mpd: Mpd = Mpd.new()
+        mpd.id = .Some(draw_ascii_token(mut t, 8u64))
+        let is_live: bool = t.pick(2u64) == 1u64
+        mpd.mpd_type = .Some(if is_live { .Dynamic } else { .Static })
+        mpd.profiles = .Some("urn:mpeg:dash:profile:isoff-live:2011")
+        mpd.min_buffer_time = .Some(IsoDuration.from_millis(1_000u64 + t.pick(5_000u64)))
+        if is_live {
+            mpd.minimum_update_period = .Some(IsoDuration.from_secs(2u64 + t.pick(10u64)))
+            mpd.availability_start_time = .Some(IsoDateTime {
+                year: 2026i32,
+                month: (1u64 + t.pick(12u64)).to_u8(),
+                day: (1u64 + t.pick(28u64)).to_u8(),
+                hour: t.pick(24u64).to_u8(),
+                minute: t.pick(60u64).to_u8(),
+                second: t.pick(60u64).to_u8(),
+                nanos: (t.pick(1000u64) * 1_000_000u64).to_u32(),
+                offset_seconds: 0i32,
+            })
+            mpd.utc_timing.push(Descriptor.new("urn:mpeg:dash:utc:http-iso:2014", .Some("https://time.example")))
+        } else {
+            mpd.media_presentation_duration = .Some(IsoDuration.from_millis(60_000u64 + t.pick(3_600_000u64)))
+        }
+        mpd.base_urls.push(BaseUrl.new("https://cdn.example/stream/"))
+
+        let n_periods: u64 = 1u64 + t.pick(2u64)
+        let total_reps: u64 = 0u64
+        let total_s: u64 = 0u64
+        let pi: u64 = 0u64
+        while pi < n_periods {
+            let p: Period = Period.new()
+            p.id = .Some(draw_ascii_token(mut t, 5u64))
+            p.start = .Some(IsoDuration.from_secs(pi * 300u64))
+            p.duration = .Some(IsoDuration.from_secs(300u64))
+
+            let aset: AdaptationSet = AdaptationSet.new()
+            aset.id = .Some("1")
+            aset.content_type = .Some("video")
+            aset.mime_type = .Some("video/mp4")
+            aset.segment_alignment = .Some(true)
+            aset.roles.push(Descriptor.new("urn:mpeg:dash:role:2011", .Some("main")))
+
+            if t.pick(2u64) == 1u64 {
+                let cp: ContentProtection = ContentProtection.new("urn:mpeg:dash:mp4protection:2011", .Some("cenc"))
+                cp.default_kid = .Some("11111111-2222-3333-4444-555555555555")
+                aset.content_protection.push(cp)
+            }
+
+            let st: SegmentTemplate = SegmentTemplate.new()
+            st.timescale = .Some(90_000u64)
+            st.start_number = .Some(1u64 + t.pick(100u64))
+            st.initialization = .Some(r"$RepresentationID$/init.mp4")
+            st.media = .Some(r"$RepresentationID$/$Number%04d$.m4s")
+            let tl: SegmentTimeline = SegmentTimeline.new()
+            let ns: u64 = 1u64 + t.pick(6u64)
+            let si: u64 = 0u64
+            while si < ns {
+                let rep_cnt: i64 = t.pick(5u64).to_i64()
+                tl.entries.push(TimelineEntry.new(
+                    if si == 0u64 { .Some(0u64) } else { .None },
+                    180_000u64 + t.pick(4u64) * 45_000u64,
+                    if rep_cnt > 0i64 { .Some(rep_cnt) } else { .None },
+                ))
+                total_s += 1u64
+                si += 1u64
+            }
+            st.segment_timeline = .Some(tl)
+            aset.segment_template = .Some(st)
+
+            let n_reps: u64 = 1u64 + t.pick(3u64)
+            let ri: u64 = 0u64
+            while ri < n_reps {
+                let r: Representation = Representation.new()
+                r.id = .Some(draw_ascii_token(mut t, 5u64))
+                r.bandwidth = .Some(500_000u64 + t.pick(10_000_000u64))
+                r.width = .Some(640u64 + ri * 640u64)
+                r.height = .Some(360u64 + ri * 360u64)
+                r.codecs = .Some("avc1.640028")
+                aset.representations.push(r)
+                total_reps += 1u64
+                ri += 1u64
+            }
+            p.adaptation_sets.push(aset)
+            mpd.periods.push(p)
+            pi += 1u64
+        }
+
+        let xml_bytes: Vec<u8> = write_mpd(mpd)?
+        let reparsed: Mpd = parse_mpd(xml_bytes.view_of())?
+        assert reparsed == mpd
+
+        let summary: MpdSummary = scan_mpd_summary(xml_bytes.view_of())?
+        assert summary.period_count == n_periods
+        assert summary.representation_count == total_reps
+        assert summary.segment_timeline_entry_count == total_s
+        assert budget_scan_mpd_summary(xml_bytes.view_of())? > 0u64
+        iter += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Suite (Arbitrary + Mutated Bytes)
+// ---------------------------------------------------------------------------
+
+priv fn fuzz_try_all(buf: [u8]) -> u64 {
+    let r1: u64 = try {
+        let m: Mpd = parse_mpd(buf)?
+        m.periods.len()
+    } catch {
+        e => err_tag(e).to_u64(),
+    }
+    let r2: u64 = try {
+        let s: MpdSummary = scan_mpd_summary(buf)?
+        s.representation_count
+    } catch {
+        e => err_tag(e).to_u64(),
+    }
+    let r3: u64 = try {
+        let d: IsoDuration = parse_iso8601_duration(buf)?
+        d.secs
+    } catch {
+        e => err_tag(e).to_u64(),
+    }
+    let r4: u64 = try {
+        let dt: IsoDateTime = parse_iso8601_datetime(buf)?
+        dt.year.to_u64()
+    } catch {
+        e => err_tag(e).to_u64(),
+    }
+    let tmp: [u8; 64] = [0u8; 64]
+    let r5: u64 = try {
+        expand_segment_template_into(buf, "r1", 1u64, 90000u64, 1000u64, 0u64, mut tmp)?
+    } catch {
+        e => err_tag(e).to_u64(),
+    }
+    r1 ^ r2 ^ r3 ^ r4 ^ r5
+}
+
+test "fuzz_arbitrary_and_mutated_mpd_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let base: [u8] = "<?xml version=\"1.0\"?><MPD type=\"static\" minBufferTime=\"PT2S\"><Period id=\"0\"><AdaptationSet contentType=\"video\"><SegmentTemplate timescale=\"90000\" media=\"$$RepresentationID$$/$$Number%04d$$.m4s\"><SegmentTimeline><S t=\"0\" d=\"180000\" r=\"2\"/></SegmentTimeline></SegmentTemplate><Representation id=\"v1\" bandwidth=\"1000000\" width=\"1280\" height=\"720\"/></AdaptationSet></Period></MPD>"
+    assert budget_scan_mpd_summary(base)? > 0u64
+
+    let done: u64 = 0u64
+    for _ in 0u64..40u64 {
+        let rnd: Vec<u8> = draw_bytes(mut t, 160u64)
+        let _ = fuzz_try_all(rnd.view_of())
+
+        let mut_xml: Vec<u8> = base.to_vec()
+        let flips: u64 = 1u64 + t.pick(8u64)
+        let fi: u64 = 0u64
+        while fi < flips {
+            let pos: u64 = t.pick(mut_xml.len())
+            mut_xml[pos] = t.pick(256u64).to_u8()
+            fi += 1u64
+        }
+        let trunc: u64 = t.pick(mut_xml.len() + 1u64)
+        let _ = fuzz_try_all(mut_xml.view_of()[0u64..trunc])
+        done += 1u64
+    }
+    assert done == 40u64
+}
