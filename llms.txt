@@ -1,0 +1,27 @@
+# dash-mpd (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) ISO/IEC 23009-1 MPEG-DASH .mpd streaming manifest codec: SIMD XML scanner, ISO-8601 durations, SegmentTimeline, URL template expander, DRM & MpdWriter
+
+- Version: v0.1.0
+- Package name: dash_mpd
+- Install: `blood pkg add github:Blood-Libs/dash-mpd@v0.1.0 --name dash_mpd`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/dash-mpd
+- Docs: https://blood-libs.github.io/dash-mpd/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.349 ms vs Rust 2.699 ms (7.74x Rust/Blood)
+- WASM32: Blood 0.450 ms (Rust N/A freestanding)
+- Native ELF: Blood 329.3 KiB vs Rust 1935.2 KiB (-83%)
+- Peak RSS: Blood 2200 KiB vs Rust 4264 KiB (-48%)
+
+## Modules (6 source files, 5758 LOC, 43 pub fn)
+- `duration.blood` (686 LOC, 12 pub fn, 2 pub types)
+- `error.blood` (200 LOC, 5 pub fn, 8 pub types)
+- `model.blood` (1238 LOC, 2 pub fn, 22 pub types)
+- `parser.blood` (1116 LOC, 2 pub fn, 0 pub types)
+- `writer.blood` (805 LOC, 2 pub fn, 1 pub types)
+- `xml.blood` (904 LOC, 20 pub fn, 5 pub types)
